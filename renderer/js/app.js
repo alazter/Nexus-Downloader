@@ -615,6 +615,7 @@ async function loadConfig() {
     settingDownloadMode.value = config.downloadMode || 'single';
   }
 
+  const modes = config.downloadModes || {};
   const allSupportedServices = ['gdrive', 'bunkr', 'mediafire', 'terabox', 'vik1ngfile', 'gofile', 'onedrive', 'torbox', 'drime', 'turbo', 'send', 'pixeldrain', 'mega', '1fichier', 'rapidgator', 'filester', 'megaup', 'generic', 'datanodes', 'filekeeper', 'fileditch'];
   allSupportedServices.forEach(svc => {
     const el = document.getElementById(`setting-mode-${svc}`);
@@ -664,6 +665,12 @@ async function loadConfig() {
   if (settingTelemetryEnabled) {
     settingTelemetryEnabled.checked = config.telemetryEnabled !== false;
   }
+
+  const settingAdaptiveLearningEnabled = document.getElementById('setting-adaptive-learning-enabled');
+  if (settingAdaptiveLearningEnabled) {
+    settingAdaptiveLearningEnabled.checked = config.adaptiveLearningEnabled !== false;
+  }
+  refreshAdaptiveLearningUI();
 
   const serviceMaxObj = config.serviceMaxConcurrent || {};
   allSupportedServices.forEach(svc => {
@@ -932,6 +939,87 @@ if (btnSyncTelemetryNow) {
   });
 }
 
+// Aprendizado Adaptativo Inteligente (Sites & Hosters)
+async function refreshAdaptiveLearningUI() {
+  if (!window.api || !window.api.getAdaptiveLearningStats) return;
+  try {
+    const res = await window.api.getAdaptiveLearningStats();
+    if (!res || !res.success || !res.stats) return;
+    const st = res.stats;
+    const elSites = document.getElementById('adaptive-sites-count');
+    const elHosters = document.getElementById('adaptive-hosters-count');
+    const elDownloads = document.getElementById('adaptive-downloads-count');
+    const elTags = document.getElementById('adaptive-top-tags');
+
+    if (elSites) elSites.textContent = String(st.originSitesCount || 0);
+    if (elHosters) elHosters.textContent = String(st.confirmedHostersCount || 0);
+    if (elDownloads) elDownloads.textContent = String(st.totalAnalyzedDownloads || 0);
+
+    if (elTags) {
+      elTags.innerHTML = '';
+      const sitePills = (st.topOriginSites || []).slice(0, 4).map(s => ({
+        label: `Site: ${s.domain} (${s.captures || s.downloads || 0})`,
+        border: 'rgba(56, 189, 248, 0.4)',
+        bg: 'rgba(56, 189, 248, 0.14)',
+        color: '#7dd3fc'
+      }));
+      const hosterPills = (st.topHosters || []).slice(0, 6).map(h => ({
+        label: `Hoster: ${h.displayName || h.domain}${h.avgSpeedMBs > 0 ? ` (${h.avgSpeedMBs} MB/s)` : ''}`,
+        border: 'rgba(167, 139, 250, 0.4)',
+        bg: 'rgba(167, 139, 250, 0.14)',
+        color: '#d8b4fe'
+      }));
+      [...sitePills, ...hosterPills].forEach(pill => {
+        const span = document.createElement('span');
+        span.style.cssText = `padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: ${pill.bg}; border: 1px solid ${pill.border}; color: ${pill.color};`;
+        span.textContent = pill.label;
+        elTags.appendChild(span);
+      });
+    }
+  } catch (e) {}
+}
+
+const settingAdaptiveLearningEnabled = document.getElementById('setting-adaptive-learning-enabled');
+if (settingAdaptiveLearningEnabled) {
+  settingAdaptiveLearningEnabled.addEventListener('change', async () => {
+    await window.api.setConfig({ adaptiveLearningEnabled: settingAdaptiveLearningEnabled.checked });
+    refreshAdaptiveLearningUI();
+  });
+}
+
+const btnRefreshAdaptiveStats = document.getElementById('btn-refresh-adaptive-stats');
+if (btnRefreshAdaptiveStats) {
+  btnRefreshAdaptiveStats.addEventListener('click', () => {
+    refreshAdaptiveLearningUI();
+  });
+}
+
+const btnClearAdaptiveMemory = document.getElementById('btn-clear-adaptive-memory');
+const adaptiveLearningStatus = document.getElementById('adaptive-learning-status');
+if (btnClearAdaptiveMemory) {
+  btnClearAdaptiveMemory.addEventListener('click', async () => {
+    if (!(await showCustomConfirm('Deseja limpar toda a memória de sites e hosters aprendidos até agora?', 'Limpar Memória Aprendida'))) {
+      return;
+    }
+    try {
+      const res = await window.api.clearAdaptiveLearningMemory();
+      if (res && res.success) {
+        await refreshAdaptiveLearningUI();
+        if (adaptiveLearningStatus) {
+          adaptiveLearningStatus.style.color = '#4ade80';
+          adaptiveLearningStatus.textContent = 'Memória reiniciada com sucesso.';
+          setTimeout(() => { adaptiveLearningStatus.textContent = ''; }, 4000);
+        }
+      }
+    } catch (err) {
+      if (adaptiveLearningStatus) {
+        adaptiveLearningStatus.style.color = '#fb7185';
+        adaptiveLearningStatus.textContent = 'Erro ao limpar memória: ' + err.message;
+      }
+    }
+  });
+}
+
 // ==========================================
 // Scanner de Links do Drive
 // ==========================================
@@ -1112,11 +1200,39 @@ function renderResults() {
     return;
   }
 
-  // Agrupa arquivos por Serviço e caminho de subpasta/diretório
+  // Helper para extrair o nome base comum de arquivos divididos em partes (.zip.001, .7z.002, .part1.rar, .r00, _0.pkg)
+  function extractSplitBaseGroupNameUI(name) {
+    if (!name || typeof name !== 'string') return null;
+    const clean = name.trim();
+    let m = clean.match(/^(.+?)(?:\.(?:zip|7z|rar|tar|gz|bz2|xz|iso|bin|nsp|xci))?\.\d{3,4}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/\.(?:zip|7z|rar|tar|gz|bz2|xz)$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)\.part\d+\.(?:rar|zip|7z|exe)$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)\.[rz]\d{2,3}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)_\d{1,3}\.pkg$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].trim();
+    }
+    m = clean.match(/^(.+?)[\s._-]+(?:\(?\s*(?:part|parte|disc|cd)\s*\d+\s*\)?)\.[a-z0-9]{2,5}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    return null;
+  }
+
+  // Agrupa arquivos por Serviço e caminho de subpasta/diretório (unificando partes do mesmo arquivo)
   const groupsMap = new Map();
   scannedFiles.forEach((file, index) => {
-    let rawGroupName = file.folderName || 'Downloads';
-    if (!file.folderName && file.relativePath && file.relativePath.includes('/')) {
+    const splitBase = extractSplitBaseGroupNameUI(file.name || file.folderName);
+    let rawGroupName = splitBase || file.folderName || 'Downloads';
+    if (!splitBase && !file.folderName && file.relativePath && file.relativePath.includes('/')) {
       const parts = file.relativePath.split('/').filter(Boolean);
       const cleanParts = parts.filter((part, idx) => idx === 0 || part !== parts[idx - 1]);
       rawGroupName = cleanParts.length > 1 ? cleanParts.slice(0, -1).join(' / ') : cleanParts[0];
@@ -1124,8 +1240,15 @@ function renderResults() {
 
     const sTag = getServiceTag(file);
     const serviceName = sTag ? (sTag.hoster ? `${sTag.text} ${sTag.hoster}` : sTag.text) : 'Google Drive';
-    const batchSuffix = file.batchId ? `:::${file.batchId}` : '';
-    const groupKey = `${serviceName}:::${rawGroupName}${batchSuffix}`;
+    let groupKey;
+    if (splitBase) {
+      const normSplit = splitBase.toLowerCase().replace(/[_\s]+/g, ' ').trim();
+      groupKey = `split:::${normSplit}`;
+    } else {
+      const isGenericGroup = !rawGroupName || rawGroupName === 'Downloads' || rawGroupName.toLowerCase().includes('avulso') || rawGroupName.toLowerCase().includes('genérico');
+      const batchSuffix = (isGenericGroup && file.batchId) ? `:::${file.batchId}` : '';
+      groupKey = `${serviceName}:::${rawGroupName.toLowerCase().replace(/[_\s]+/g, ' ').trim()}${batchSuffix}`;
+    }
 
     if (!groupsMap.has(groupKey)) {
       groupsMap.set(groupKey, { groupName: rawGroupName, groupItems: [] });
@@ -1586,12 +1709,16 @@ function getFileTypeTag(item) {
     return { text: '.Vídeo', bg: 'rgba(6, 182, 212, 0.18)', color: '#38bdf8', border: 'rgba(6, 182, 212, 0.4)' };
   }
 
-  if (name.endsWith('.zip') || name.endsWith('.7z') || name.endsWith('.tar') || name.endsWith('.gz') || name.endsWith('.bz2')) {
+  if (name.endsWith('.zip') || name.endsWith('.7z') || name.endsWith('.tar') || name.endsWith('.gz') || name.endsWith('.bz2') || /\.(?:zip|7z|tar|gz|bz2|xz)\.\d{3,4}$/i.test(name)) {
     return { text: '.Zip', bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' };
   }
 
-  if (name.endsWith('.rar')) {
+  if (name.endsWith('.rar') || /\.(?:r\d{2,3}|part\d+\.rar|rar\.\d{3,4})$/i.test(name)) {
     return { text: '.Rar', bg: 'rgba(245, 158, 11, 0.18)', color: '#fbbf24', border: 'rgba(245, 158, 11, 0.4)' };
+  }
+
+  if (/\.\d{3,4}$/.test(name)) {
+    return { text: '.Parte', bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' };
   }
 
   if (name.endsWith('.pkg')) {
@@ -1615,8 +1742,11 @@ function getFolderTypeTag(folderItems, folderName) {
     return { text: '.Rar', bg: 'rgba(245, 158, 11, 0.18)', color: '#fbbf24', border: 'rgba(245, 158, 11, 0.4)' };
   }
 
-  // 2. Arquivos comprimidos ZIP / 7Z / etc.
-  if (folderItems.some(i => zipExts.some(ext => (i.name || '').toLowerCase().endsWith(ext))) || zipExts.some(ext => fName.endsWith(ext))) {
+  // 2. Arquivos comprimidos ZIP / 7Z / volumes divididos (.zip.001, .7z.001, etc.)
+  if (folderItems.some(i => {
+    const nm = (i.name || '').toLowerCase();
+    return zipExts.some(ext => nm.endsWith(ext)) || /\.(?:zip|7z|tar|gz|bz2|xz)\.\d{3,4}$/i.test(nm);
+  }) || zipExts.some(ext => fName.endsWith(ext))) {
     return { text: '.Zip', bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' };
   }
 
@@ -1873,145 +2003,115 @@ function renderServiceTagHTML(sTag, isTableRow = false, originTag = null) {
   return html;
 }
 
-function getServiceTag(file) {
+function isItemProcessedByTorbox(file) {
+  if (!file) return false;
+  if (file.isTorbox === false) return false;
+  const id = String(file.id || '');
+  const svc = String(file.service || '').toLowerCase();
+  const dUrl = String(file.directUrl || file.downloadUrl || file.url || '').toLowerCase();
+  return !!(
+    file.isTorbox === true ||
+    id.startsWith('torbox_') ||
+    file.torboxType ||
+    (file.torboxId && Number(file.torboxId) > 0) ||
+    svc === 'torbox' ||
+    dUrl.includes('tb-cdn') ||
+    dUrl.includes('api.torbox.app')
+  );
+}
+
+function getRawHosterTag(file) {
   if (!file) return { text: 'Download Direto', bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
 
   const id = String(file.id || '');
   const service = String((file && file.service) || '');
-  const url = String((file && (file.downloadUrl || file.directUrl || file.sourceUrl || file.originalUrl || file.url || '')) || '').toLowerCase();
+  const serviceLower = service.toLowerCase();
+  // Prioriza URLs originais do hoster (antes de eventual substituicao de url/directUrl por tb-cdn)
+  const origUrl = String((file && (file.originalUrl || file.sourceUrl || file.sendUrl || file.mediafireUrl || file.teraboxUrl || file.bunkrPageUrl || file.oneDriveUrl || file.url || file.downloadUrl || file.directUrl || '')) || '').toLowerCase();
 
-  // 1. Google Drive (Exige id gdrive_ ou domínio oficial drive.google.com / docs.google.com)
-  if (id.startsWith('gdrive_') || service === 'Google Drive' || url.includes('drive.google.com') || url.includes('docs.google.com')) {
+  if (id.startsWith('gdrive_') || service === 'Google Drive' || origUrl.includes('drive.google.com') || origUrl.includes('docs.google.com')) {
     return { text: 'Google Drive', bg: 'rgba(34, 197, 94, 0.18)', color: '#4ade80', border: 'rgba(34, 197, 94, 0.4)' };
   }
-
-  // 2. Filester (deve preceder Bunkr para evitar falso-positivo em .cdn.cr)
-  if (id.startsWith('filester_') || service.toLowerCase() === 'filester' || url.includes('filester.sh') || url.includes('filester.me') || url.includes('fsc2.cdn.cr')) {
+  if (id.startsWith('filester_') || serviceLower === 'filester' || origUrl.includes('filester.sh') || origUrl.includes('filester.me') || origUrl.includes('fsc2.cdn.cr')) {
     return { text: 'Filester', bg: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8', border: 'rgba(56, 189, 248, 0.4)' };
   }
-
-  // 3. MegaUp
-  if (id.startsWith('megaup_') || service.toLowerCase() === 'megaup' || url.includes('megaup.net')) {
+  if (id.startsWith('megaup_') || serviceLower === 'megaup' || origUrl.includes('megaup.net')) {
     return { text: 'MegaUp', bg: 'rgba(168, 85, 247, 0.18)', color: '#c084fc', border: 'rgba(168, 85, 247, 0.4)' };
   }
-
-  // 4. Bunkr (Exige id bunkr_ ou domínios oficiais Bunkr, exceto Filester CDN)
-  if (id.startsWith('bunkr_') || service === 'Bunkr' || url.includes('bunkr') || url.includes('balbums') || (url.includes('.cdn.cr') && !url.includes('fsc2.cdn.cr'))) {
+  if (id.startsWith('bunkr_') || service === 'Bunkr' || origUrl.includes('bunkr') || origUrl.includes('balbums') || (origUrl.includes('.cdn.cr') && !origUrl.includes('fsc2.cdn.cr'))) {
     return { text: 'Bunkr', bg: 'rgba(99, 102, 241, 0.18)', color: '#818cf8', border: 'rgba(99, 102, 241, 0.4)' };
   }
-
-  // 5. TeraBox (Exige id terabox_ ou domínios oficiais TeraBox)
-  if (id.startsWith('terabox_') || service === 'TeraBox' || url.includes('terabox') || url.includes('1024tera') || url.includes('freeterabox') || url.includes('gibibox') || url.includes('4funbox')) {
+  if (id.startsWith('terabox_') || service === 'TeraBox' || origUrl.includes('terabox') || origUrl.includes('1024tera') || origUrl.includes('freeterabox') || origUrl.includes('gibibox') || origUrl.includes('4funbox')) {
     return { text: 'TeraBox', bg: 'rgba(255, 170, 0, 0.18)', color: '#ffb703', border: 'rgba(255, 170, 0, 0.4)' };
   }
-
-  // 6. MediaFire (Exige id mediafire_ ou domínio mediafire.com)
-  if (id.startsWith('mediafire_') || service === 'MediaFire' || url.includes('mediafire.com')) {
+  if (id.startsWith('mediafire_') || service === 'MediaFire' || origUrl.includes('mediafire.com')) {
     return { text: 'MediaFire', bg: 'rgba(6, 182, 212, 0.18)', color: '#38bdf8', border: 'rgba(6, 182, 212, 0.4)' };
   }
-
-  // 7. Microsoft OneDrive / SharePoint
-  if (id.startsWith('onedrive_') || service === 'Microsoft OneDrive' || url.includes('onedrive') || url.includes('1drv.ms') || url.includes('sharepoint')) {
+  if (id.startsWith('onedrive_') || service === 'Microsoft OneDrive' || origUrl.includes('onedrive') || origUrl.includes('1drv.ms') || origUrl.includes('sharepoint')) {
     return { text: 'Microsoft OneDrive', bg: 'rgba(255, 255, 255, 0.18)', color: '#ffffff', border: 'rgba(255, 255, 255, 0.4)' };
   }
-
-  // 8. Send
-  if (id.startsWith('send_') || service === 'Send' || url.includes('send.now') || url.includes('send.cm') || url.includes('sendit.cloud')) {
+  if (id.startsWith('send_') || service === 'Send' || origUrl.includes('send.now') || origUrl.includes('send.cm') || origUrl.includes('sendit.cloud')) {
     return { text: 'Send', bg: 'rgba(236, 72, 153, 0.18)', color: '#f472b6', border: 'rgba(236, 72, 153, 0.4)' };
   }
-
-  // 9. PixelDrain
-  if (id.startsWith('pixeldrain_') || service === 'PixelDrain' || url.includes('pixeldrain.com')) {
+  if (id.startsWith('pixeldrain_') || service === 'PixelDrain' || origUrl.includes('pixeldrain.com')) {
     return { text: 'PixelDrain', bg: 'rgba(249, 115, 22, 0.18)', color: '#fb923c', border: 'rgba(249, 115, 22, 0.4)' };
   }
-
-  // 10. Drime Cloud
-  if (id.startsWith('drime_') || service === 'Drime Cloud' || url.includes('drime.cloud')) {
+  if (id.startsWith('drime_') || service === 'Drime Cloud' || origUrl.includes('drime.cloud')) {
     return { text: 'Drime Cloud', bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' };
   }
-
-  // 11. Turbo.cr
-  if (id.startsWith('turbo_') || service === 'Turbo.cr' || url.includes('turbo.cr') || url.includes('turbocdn.st')) {
+  if (id.startsWith('turbo_') || service === 'Turbo.cr' || origUrl.includes('turbo.cr') || origUrl.includes('turbocdn.st')) {
     return { text: 'Turbo.cr', bg: 'rgba(244, 63, 94, 0.18)', color: '#fb7185', border: 'rgba(244, 63, 94, 0.4)' };
   }
-
-  // 12. Vik1ngFile
-  if (id.startsWith('vik1ng_') || service === 'Vik1ngFile' || url.includes('vik1ngfile') || url.includes('vikingfile')) {
+  if (id.startsWith('vik1ng_') || service === 'Vik1ngFile' || origUrl.includes('vik1ngfile') || origUrl.includes('vik1ngf1le') || origUrl.includes('vikingfile')) {
     return { text: 'Vik1ngFile', bg: 'rgba(168, 85, 247, 0.18)', color: '#c084fc', border: 'rgba(168, 85, 247, 0.4)' };
   }
-
-  // 13. GoFile
-  if (id.startsWith('gofile_') || service === 'GoFile' || url.includes('gofile.io') || url.includes('gofile')) {
+  if (id.startsWith('gofile_') || service === 'GoFile' || origUrl.includes('gofile.io') || origUrl.includes('gofile')) {
     return { text: 'GoFile', bg: 'rgba(59, 130, 246, 0.18)', color: '#60a5fa', border: 'rgba(59, 130, 246, 0.4)' };
   }
-
-  // 14. MEGA
-  if (id.startsWith('mega_') || service.toLowerCase() === 'mega' || url.includes('mega.nz') || url.includes('mega.co.nz') || url.includes('mega.io')) {
+  if (id.startsWith('mega_') || serviceLower === 'mega' || origUrl.includes('mega.nz') || origUrl.includes('mega.co.nz') || origUrl.includes('mega.io')) {
     return { text: 'MEGA', bg: 'rgba(239, 68, 68, 0.18)', color: '#f87171', border: 'rgba(239, 68, 68, 0.4)' };
   }
-
-  // 14.5. PlayStation CDN
-  if (id.startsWith('psn_') || service.toLowerCase() === 'playstation' || url.includes('dl.playstation.net') || url.includes('playstation.net')) {
+  if (id.startsWith('psn_') || serviceLower === 'playstation' || origUrl.includes('dl.playstation.net') || origUrl.includes('playstation.net')) {
     return { text: 'PlayStation', bg: 'rgba(0, 112, 209, 0.22)', color: '#60a5fa', border: 'rgba(0, 112, 209, 0.5)' };
   }
-
-  // 15. 1Fichier
-  if (id.startsWith('1fichier_') || id.startsWith('onefichier_') || service.toLowerCase() === '1fichier' || url.includes('1fichier.com')) {
+  if (id.startsWith('1fichier_') || id.startsWith('onefichier_') || serviceLower === '1fichier' || origUrl.includes('1fichier.com')) {
     return { text: '1Fichier', bg: 'rgba(99, 102, 241, 0.18)', color: '#818cf8', border: 'rgba(99, 102, 241, 0.4)' };
   }
-
-  // 16. RapidGator
-  if (id.startsWith('rapidgator_') || service.toLowerCase() === 'rapidgator' || url.includes('rapidgator.net') || url.includes('rg.to')) {
+  if (id.startsWith('rapidgator_') || serviceLower === 'rapidgator' || origUrl.includes('rapidgator.net') || origUrl.includes('rg.to')) {
     return { text: 'RapidGator', bg: 'rgba(234, 88, 12, 0.18)', color: '#fb923c', border: 'rgba(234, 88, 12, 0.4)' };
   }
-
-  // 17. Sites Genéricos
+  if (id.startsWith('datanodes_') || serviceLower === 'datanodes' || origUrl.includes('datanodes.to') || origUrl.includes('datanodes.')) {
+    return { text: 'DataNodes', bg: 'rgba(59, 130, 246, 0.18)', color: '#60a5fa', border: 'rgba(59, 130, 246, 0.4)' };
+  }
+  if (id.startsWith('filekeeper_') || serviceLower === 'filekeeper' || origUrl.includes('filekeeper.net') || origUrl.includes('filekeeper.')) {
+    return { text: 'FileKeeper', bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' };
+  }
+  if (id.startsWith('fileditch_') || serviceLower === 'fileditch' || origUrl.includes('fileditch')) {
+    return { text: 'FileDitch', bg: 'rgba(244, 63, 94, 0.18)', color: '#fb7185', border: 'rgba(244, 63, 94, 0.4)' };
+  }
+  if ((file && file.torboxType === 'torrent') || service === 'Torrent' || id.includes('torrent') || !!(file && file.hash) || origUrl.startsWith('magnet:') || origUrl.endsWith('.torrent')) {
+    return { text: 'Torrent', bg: 'rgba(234, 179, 8, 0.18)', color: '#facc15', border: 'rgba(234, 179, 8, 0.4)' };
+  }
   if (id.startsWith('generic_') || id.startsWith('scraper_') || service === 'generic' || service === 'Sites Genéricos' || (file && file.folderName && file.folderName.includes('Sites Genéricos'))) {
     return { text: 'Sites Genéricos', bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
   }
 
-  // 12. Torbox / Torrent / Debrid
-  if (id.startsWith('torbox_') || (file && file.torboxType) || url.includes('tb-cdn') || service === 'Torrent' || url.startsWith('magnet:') || url.endsWith('.torrent')) {
-    const isTorrent = (file && file.torboxType === 'torrent') || service === 'Torrent' || id.includes('torrent') || !!(file && file.hash) || (url && (url.startsWith('magnet:') || url.endsWith('.torrent')));
-    const hosterName = detectTorboxHoster(file);
-    const result = { 
-      text: 'Torbox', 
-      bg: 'rgba(139, 92, 246, 0.18)', 
-      color: '#a78bfa', 
-      border: 'rgba(139, 92, 246, 0.4)' 
-    };
-    if (isTorrent) {
-      result.hoster = 'Torrent';
-      result.hosterTag = {
-        text: 'Torrent',
-        bg: 'rgba(234, 179, 8, 0.18)',
-        color: '#facc15',
-        border: 'rgba(234, 179, 8, 0.4)'
-      };
-    } else if (hosterName) {
-      result.hoster = hosterName;
-      const hTag = getServiceTag({ service: hosterName, url: file && (file.sourceUrl || file.originalUrl || file.url || '') });
-      result.hosterTag = {
-        text: hosterName,
-        bg: hTag.bg,
-        color: hTag.color,
-        border: hTag.border
-      };
-    }
-    return result;
+  // Se o servico vier como 'torbox', tenta extrair o hoster original pela URL
+  const detectedFromTb = detectTorboxHoster(file);
+  if (detectedFromTb && detectedFromTb.toLowerCase() !== 'torbox') {
+    return { text: detectedFromTb, bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
   }
 
-  // 12. Provedor Web / Link Genérico (Extrai o nome real do domínio de qualquer outro link)
-  let hostName = service && service !== 'Google Drive' ? service : '';
+  let hostName = (service && serviceLower !== 'torbox' && service !== 'Google Drive') ? service : '';
   if (!hostName) {
     try {
-      if (url && url.startsWith('http')) {
-        const parsed = new URL(url);
+      if (origUrl && origUrl.startsWith('http')) {
+        const parsed = new URL(origUrl);
         const host = parsed.hostname.replace(/^www\./i, '');
         const parts = host.split('.');
         if (parts.length >= 2) {
           const domainName = parts[parts.length - 2];
-          if (domainName && domainName.length > 2) {
+          if (domainName && domainName.length > 2 && domainName !== 'tb-cdn' && domainName !== 'torbox') {
             hostName = domainName.charAt(0).toUpperCase() + domainName.slice(1);
           }
         }
@@ -2019,9 +2119,31 @@ function getServiceTag(file) {
     } catch (e) {}
   }
 
-  if (!hostName) hostName = 'Download Direto';
-
+  if (!hostName) return null;
   return { text: hostName, bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
+}
+
+function getServiceTag(file) {
+  if (!file) return { text: 'Download Direto', bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
+
+  const hosterTag = getRawHosterTag(file);
+  const usedTorbox = isItemProcessedByTorbox(file);
+
+  if (usedTorbox) {
+    const result = {
+      text: 'Torbox',
+      bg: 'rgba(139, 92, 246, 0.18)',
+      color: '#a78bfa',
+      border: 'rgba(139, 92, 246, 0.4)'
+    };
+    if (hosterTag && hosterTag.text && hosterTag.text.toLowerCase() !== 'torbox') {
+      result.hoster = hosterTag.text;
+      result.hosterTag = hosterTag;
+    }
+    return result;
+  }
+
+  return hosterTag || { text: 'Download Direto', bg: 'rgba(148, 163, 184, 0.18)', color: '#cbd5e1', border: 'rgba(148, 163, 184, 0.4)' };
 }
 
 function getItemSortRank(item) {
@@ -2167,24 +2289,69 @@ function renderQueue(queue) {
 
   if (emptyStateElem) emptyStateElem.style.display = 'none';
 
-  // Agrupa arquivos por Serviço + Hoster e folderName
+  const extractSplitBaseForQueue = (name) => {
+    if (!name || typeof name !== 'string') return null;
+    const clean = name.trim();
+    let m = clean.match(/^(.+?)(?:\.(?:zip|7z|rar|tar|gz|bz2|xz|iso|bin|nsp|xci))?\.\d{3,4}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/\.(?:zip|7z|rar|tar|gz|bz2|xz)$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)\.part\d+\.(?:rar|zip|7z|exe)$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)\.[rz]\d{2,3}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    m = clean.match(/^(.+?)_\d{1,3}\.pkg$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].trim();
+    }
+    m = clean.match(/^(.+?)[\s._-]+(?:\(?\s*(?:part|parte|disc|cd)\s*\d+\s*\)?)\.[a-z0-9]{2,5}$/i);
+    if (m && m[1] && m[1].trim().length >= 3) {
+      return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    return null;
+  };
+
+  // Agrupa arquivos por nome base de partes divididas (independente de atraso/batchId ou troca de tag DataNodes->Torbox) ou por pasta
   const folderMap = new Map();
   queue.forEach(item => {
     const sTag = getServiceTag(item);
     const serviceName = sTag ? (sTag.hoster ? `${sTag.text} ${sTag.hoster}` : sTag.text) : 'Google Drive';
-    const rawFolder = item.folderName || 'Downloads';
-    const batchSuffix = item.batchId ? `:::${item.batchId}` : '';
-    const groupKey = `${serviceName}:::${rawFolder}${batchSuffix}`;
+    const splitBase = extractSplitBaseForQueue(item.name) || extractSplitBaseForQueue(item.folderName);
+
+    let rawFolder = splitBase || item.folderName || 'Downloads';
+    let groupKey;
+
+    if (splitBase) {
+      const normSplit = splitBase.toLowerCase().replace(/[_\s]+/g, ' ').trim();
+      groupKey = `split:::${normSplit}`;
+    } else {
+      const normFolder = rawFolder.toLowerCase().replace(/[_\s]+/g, ' ').trim();
+      const isGenericFolder = !rawFolder || rawFolder === 'Downloads' || normFolder.includes('avulso') || normFolder.includes('genérico') || normFolder.includes('generico');
+      const batchSuffix = (isGenericFolder && item.batchId) ? `:::${item.batchId}` : '';
+      groupKey = isGenericFolder ? `${serviceName}:::${normFolder}${batchSuffix}` : `folder:::${normFolder}`;
+    }
+
     if (!folderMap.has(groupKey)) {
       folderMap.set(groupKey, { serviceName, folderName: rawFolder, items: [] });
     }
     folderMap.get(groupKey).items.push(item);
   });
 
+  // Ordena partes divididas numericamente (.001, .002, .003...) dentro do mesmo grupo
+  folderMap.forEach((group, key) => {
+    if (key.startsWith('split:::') && group.items.length > 1) {
+      group.items.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' }));
+    }
+  });
+
   // Helper para identificar se um item está aguardando/processando exclusivamente na nuvem Torbox antes de baixar no PC
   const isTorboxPendingItem = (item) => {
-    if (!item || item.status === 'completed') return false;
-    const isTb = !!(item.torboxType || item.torboxId || (item.id && String(item.id).startsWith('torbox_')) || item.service === 'torbox');
+    if (!item || item.status === 'completed' || item.status === 'failed' || item.status === 'paused') return false;
+    const isTb = !!(item.torboxType || item.torboxId || (item.id && String(item.id).startsWith('torbox_')) || item.service === 'torbox' || item.routingMode === 'torbox_nexus');
     if (!isTb) return false;
 
     // Se o item já está sendo transferido/baixado localmente no PC (sem pendência na nuvem), vai para Em Andamento
@@ -2194,7 +2361,7 @@ function renderQueue(queue) {
     if (item.isCloudProcessing || item.isCloudDownloading) return true;
     if (item.cloudMessage && !item.cloudMessage.toLowerCase().includes('concluído')) return true;
     if (item.cloudProgress !== undefined && item.cloudProgress < 100) return true;
-    if (item.cloudStatus && (item.cloudStatus.includes('Fila') || item.cloudStatus.includes('Baixando') || item.cloudStatus.includes('Processando') || item.cloudStatus.includes('Aguardando'))) return true;
+    if (item.cloudStatus && (item.cloudStatus.includes('Fila') || item.cloudStatus.includes('Baixando') || item.cloudStatus.includes('Processando') || item.cloudStatus.includes('Aguardando') || item.cloudStatus.includes('Enviando'))) return true;
     if (item.isFinished === false) return true;
     if ((item.torboxType || (item.id && String(item.id).startsWith('torbox_'))) && item.cloudMessage) return true;
 
@@ -2549,7 +2716,7 @@ function renderQueue(queue) {
 
         const titleRow = document.createElement('div');
         titleRow.className = 'queue-folder-title-row';
-        const sampleFile = folderItems[0];
+        const sampleFile = folderItems.find(f => isItemProcessedByTorbox(f)) || folderItems[0];
         const serviceTag = getServiceTag(sampleFile);
         const folderTag = getFolderTypeTag(folderItems, folderName);
         const titleGroup = document.createElement('div');
@@ -2561,9 +2728,9 @@ function renderQueue(queue) {
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
             </svg>
           </div>
-          ${renderServiceTagHTML(serviceTag, false, getOriginTag(sampleFile))}
-          <span style="background: ${folderTag.bg}; color: ${folderTag.color}; border: 1px solid ${folderTag.border}; font-weight: 700; padding: 2px 7px; border-radius: 4px; font-size: 11px; margin-right: 8px; display: inline-block; vertical-align: middle; flex-shrink: 0; white-space: nowrap;">${folderTag.text}</span>
-          <span class="queue-folder-name" title="${folderName}">${folderName}</span>
+          <span class="queue-folder-tags-slot" style="display: inline-flex; align-items: center;">${renderServiceTagHTML(serviceTag, false, getOriginTag(sampleFile))}</span>
+          <span class="queue-folder-ext-tag" style="background: ${folderTag.bg}; color: ${folderTag.color}; border: 1px solid ${folderTag.border}; font-weight: 700; padding: 2px 7px; border-radius: 4px; font-size: 11px; margin-right: 8px; display: inline-block; vertical-align: middle; flex-shrink: 0; white-space: nowrap;">${folderTag.text}</span>
+          <span class="queue-folder-name" title="${escapeHtml(folderName)}">${escapeHtml(folderName)}</span>
         `;
 
         const badgeGroup = document.createElement('div');
@@ -2673,28 +2840,56 @@ function renderQueue(queue) {
       // Reposiciona no container correto da seção
       container.appendChild(folderCard);
 
+      // Sincroniza dinamicamente as tags do cabeçalho da pasta (ex: inclui Torbox somente quando processado pelo Torbox, e remove se baixado direto)
+      const folderTagsSlot = folderCard.querySelector('.queue-folder-tags-slot');
+      if (folderTagsSlot) {
+        const liveSample = folderItems.find(f => isItemProcessedByTorbox(f)) || folderItems[0];
+        const liveSvcTag = getServiceTag(liveSample);
+        const nextFolderTagsHtml = renderServiceTagHTML(liveSvcTag, false, getOriginTag(liveSample));
+        if (folderTagsSlot.innerHTML !== nextFolderTagsHtml) {
+          folderTagsSlot.innerHTML = nextFolderTagsHtml;
+        }
+      }
+      const folderExtTagEl = folderCard.querySelector('.queue-folder-ext-tag');
+      if (folderExtTagEl) {
+        const liveFolderTag = getFolderTypeTag(folderItems, folderName);
+        if (folderExtTagEl.textContent !== liveFolderTag.text) {
+          folderExtTagEl.textContent = liveFolderTag.text;
+          folderExtTagEl.style.background = liveFolderTag.bg;
+          folderExtTagEl.style.color = liveFolderTag.color;
+          folderExtTagEl.style.border = `1px solid ${liveFolderTag.border}`;
+        }
+      }
+      const folderNameEl = folderCard.querySelector('.queue-folder-name');
+      if (folderNameEl && folderNameEl.textContent !== folderName) {
+        folderNameEl.textContent = folderName;
+        folderNameEl.title = folderName;
+      }
+
       // Atualiza textos e progresso do cabeçalho sem recriar o DOM (sem piscar)
       const badgeSpan = folderCard.querySelector('.queue-folder-badge');
       const percentSpan = folderCard.querySelector('.queue-folder-percent');
       const progressFill = folderCard.querySelector('.queue-folder-progress-fill');
 
-      // Garante que itens do Torbox em fase de aguardo contenham cloudMessage/cloudProgress para sinalização nos cartões
+      // Garante que itens do Torbox REALMENTE em fase de aguardo na nuvem exibam cloudMessage/cloudProgress
       folderItems.forEach(f => {
-        const isTb = f && (f.id.startsWith('torbox_') || f.torboxType || f.torboxId);
-        if (isTb && f.status === 'downloading' && (f.downloadedBytes === 0 || f.downloadedBytes === undefined)) {
+        const isTb = f && (String(f.id || '').startsWith('torbox_') || f.torboxType || f.torboxId || f.routingMode === 'torbox_nexus');
+        if (isTb && f.isCloudProcessing && !f.isFinished && f.status === 'downloading' && (f.downloadedBytes === 0 || f.downloadedBytes === undefined)) {
           if (f.cloudProgress === undefined) f.cloudProgress = f.progress || 0;
           if (!f.cloudMessage) f.cloudMessage = `Torbox baixando no servidor (${f.cloudProgress}%)...`;
         }
       });
 
       const cloudDownloadingItem = folderItems.find(f => {
-        const isTb = f && (String(f.id).startsWith('torbox_') || f.torboxType || f.torboxId || f.service === 'torbox');
-        return isTb && (f.cloudMessage || f.cloudProgress !== undefined || isTorboxPendingItem(f)) && f.status !== 'completed';
+        if (!f || (f.status !== 'downloading' && f.status !== 'pending')) return false;
+        const isTb = String(f.id || '').startsWith('torbox_') || f.torboxType || f.torboxId || f.service === 'torbox' || f.routingMode === 'torbox_nexus';
+        return isTb && (f.downloadedBytes || 0) === 0 && (f.isCloudProcessing || f.cloudMessage || isTorboxPendingItem(f));
       });
       if (cloudDownloadingItem) {
         const cProg = cloudDownloadingItem.cloudProgress !== undefined ? cloudDownloadingItem.cloudProgress : (cloudDownloadingItem.progress || 0);
+        const cLabel = cloudDownloadingItem.cloudMessage || `Torbox (${cProg}%) • Aguardando término no servidor`;
         if (badgeSpan) {
-          badgeSpan.innerHTML = `<img src="assets/torbox_box_logo.png" width="14" height="14" style="vertical-align: middle; margin-right: 4px;"> Torbox (${cProg}%) • Aguardando término no servidor`;
+          badgeSpan.innerHTML = `<img src="assets/torbox_box_logo.png" width="14" height="14" style="vertical-align: middle; margin-right: 4px;"> ${escapeHtml(cLabel)}`;
           badgeSpan.style.background = 'rgba(245, 158, 11, 0.18)';
           badgeSpan.style.color = '#fbbf24';
           badgeSpan.style.border = '1px solid rgba(245, 158, 11, 0.5)';
@@ -2738,7 +2933,7 @@ function renderQueue(queue) {
       if (statusChipsContainer) {
         const downloadingCount = folderItems.filter(f => f.status === 'downloading').length;
         const pausedCount = folderItems.filter(f => f.status === 'paused').length;
-        const errorCount = folderItems.filter(f => f.status === 'error').length;
+        const errorCount = folderItems.filter(f => f.status === 'error' || f.status === 'failed').length;
         const pendingCount = folderItems.filter(f => !f.status || f.status === 'pending' || f.status === 'queued' || f.status === 'waiting').length;
 
         let chipsHTML = '';
@@ -2785,10 +2980,11 @@ function renderQueue(queue) {
         let showProgress = false;
 
         if (item.status === 'downloading') {
-          const isTbItem = item && (String(item.id).startsWith('torbox_') || item.torboxType || item.torboxId || item.service === 'torbox');
-          if (isTbItem && (item.cloudMessage || item.cloudProgress !== undefined || (item.downloadedBytes === 0 || item.downloadedBytes === undefined))) {
+          const isTbItem = item && (String(item.id).startsWith('torbox_') || item.torboxType || item.torboxId || item.service === 'torbox' || item.routingMode === 'torbox_nexus');
+          const isWaitingCloud = isTbItem && !item.isFinished && (item.isCloudProcessing || item.cloudMessage);
+          if (isWaitingCloud) {
             const cProg = item.cloudProgress !== undefined ? item.cloudProgress : (item.progress || 0);
-            statusText = `Torbox baixando no servidor (${cProg}%)... Aguardando término para iniciar local`;
+            statusText = item.cloudMessage || `Torbox baixando no servidor (${cProg}%)... Aguardando término para iniciar local`;
             statusClass = 'status-downloading';
             showProgress = true;
           } else {
@@ -2797,10 +2993,10 @@ function renderQueue(queue) {
             showProgress = true;
           }
         } else if (item.status === 'pending' || !item.status) {
-          const isTbItem = item && (String(item.id).startsWith('torbox_') || item.torboxType || item.torboxId || item.service === 'torbox');
-          if (isTbItem && (item.cloudMessage || item.cloudProgress !== undefined || item.isFinished === false)) {
+          const isTbItem = item && (String(item.id).startsWith('torbox_') || item.torboxType || item.torboxId || item.service === 'torbox' || item.routingMode === 'torbox_nexus');
+          if (isTbItem && !item.isFinished && (item.isCloudProcessing || item.cloudMessage || item.isFinished === false)) {
             const cProg = item.cloudProgress !== undefined ? item.cloudProgress : (item.progress || 0);
-            statusText = `Torbox baixando no servidor (${cProg}%)... Aguardando término para iniciar local`;
+            statusText = item.cloudMessage || `Torbox baixando no servidor (${cProg}%)... Aguardando término para iniciar local`;
             statusClass = 'status-downloading';
             showProgress = true;
           } else {
@@ -2814,7 +3010,7 @@ function renderQueue(queue) {
         } else if (item.status === 'completed') {
           statusText = 'Concluído (100%)';
           statusClass = 'status-completed';
-        } else if (item.status === 'error') {
+        } else if (item.status === 'error' || item.status === 'failed') {
           statusText = `Erro: ${item.error || 'Falha no download'}`;
           statusClass = 'status-error';
         }
@@ -2849,8 +3045,8 @@ function renderQueue(queue) {
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
                 </button>
               ` : ''}
-              ${item.status === 'paused' ? `
-                <button class="btn-icon btn-item-resume" data-id="${item.id}" title="Retomar download">
+              ${(item.status === 'paused' || item.status === 'failed' || item.status === 'error') ? `
+                <button class="btn-icon btn-item-resume" data-id="${item.id}" title="${item.status === 'paused' ? 'Retomar download' : 'Tentar novamente'}">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                 </button>
               ` : ''}
@@ -4681,6 +4877,11 @@ window.addEventListener('resize', () => {
 window.addEventListener('DOMContentLoaded', async () => {
   checkAuthStatus();
   loadConfig();
+  if (window.api && window.api.onConfigUpdated) {
+    window.api.onConfigUpdated(() => {
+      loadConfig();
+    });
+  }
   startFooterStatusCycle();
   initFooterStatusDraggable();
   initGithubButtonDraggable();
@@ -4774,7 +4975,8 @@ function refreshAuditTable() {
       const folder = (item.folderName || '').toLowerCase();
       const url = (item.url || item.sourceUrl || '').toLowerCase();
       const fileTag = getFileTypeTag(item).text.toLowerCase();
-      return name.includes(q) || hoster.includes(q) || folder.includes(q) || url.includes(q) || fileTag.includes(q);
+      const torboxMatch = isItemProcessedByTorbox(item) && 'torbox'.includes(q);
+      return name.includes(q) || hoster.includes(q) || folder.includes(q) || url.includes(q) || fileTag.includes(q) || torboxMatch;
     });
   }
 

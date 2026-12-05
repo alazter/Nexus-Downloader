@@ -3,13 +3,346 @@
   if (window.__NEXUS_DOWNLOADER_LOADED__) return;
   window.__NEXUS_DOWNLOADER_LOADED__ = true;
 
+  const ROUTING_SERVICES_LIST = [
+    { key: 'datanodes', name: 'DataNodes', domain: 'datanodes.to', defaultMode: 'torbox_nexus' },
+    { key: '1fichier', name: '1Fichier', domain: '1fichier.com', defaultMode: 'torbox_nexus' },
+    { key: 'filekeeper', name: 'FileKeeper', domain: 'filekeeper.net', defaultMode: 'torbox_nexus' },
+    { key: 'rapidgator', name: 'Rapidgator', domain: 'rapidgator.net / rg.to', defaultMode: 'torbox_nexus' },
+    { key: 'mega', name: 'MEGA', domain: 'mega.nz / mega.io', defaultMode: 'torbox_nexus' },
+    { key: 'megaup', name: 'MegaUp', domain: 'megaup.net', defaultMode: 'torbox_nexus' },
+    { key: 'torrent', name: 'Torrents / Magnet', domain: 'magnet:? / .torrent', defaultMode: 'torbox_nexus' },
+    { key: 'mediafire', name: 'MediaFire', domain: 'mediafire.com', defaultMode: 'nexus_only' },
+    { key: 'gdrive', name: 'Google Drive', domain: 'drive.google.com', defaultMode: 'nexus_only' },
+    { key: 'gofile', name: 'GoFile', domain: 'gofile.io', defaultMode: 'nexus_only' },
+    { key: 'bunkr', name: 'Bunkr', domain: 'bunkr.* / balbums', defaultMode: 'nexus_only' },
+    { key: 'pixeldrain', name: 'PixelDrain', domain: 'pixeldrain.com', defaultMode: 'nexus_only' },
+    { key: 'terabox', name: 'TeraBox', domain: 'terabox / 1024tera', defaultMode: 'nexus_only' },
+    { key: 'onedrive', name: 'Microsoft OneDrive', domain: 'onedrive / 1drv.ms', defaultMode: 'nexus_only' },
+    { key: 'send', name: 'Send.cm / Send.now', domain: 'send.cm / send.now', defaultMode: 'torbox_nexus' },
+    { key: 'vik1ngfile', name: 'Vik1ngFile', domain: 'vik1ngfile.com', defaultMode: 'nexus_only' },
+    { key: 'filester', name: 'Filester', domain: 'filester.me / .sh', defaultMode: 'nexus_only' },
+    { key: 'fileditch', name: 'FileDitch', domain: 'fileditchfiles.st', defaultMode: 'nexus_only' },
+    { key: 'turbo', name: 'Turbo.cr', domain: 'turbo.cr', defaultMode: 'nexus_only' },
+    { key: 'drime', name: 'Drime Cloud', domain: 'drime.cloud', defaultMode: 'nexus_only' },
+    { key: 'multiup', name: 'MultiUp Mirrors', domain: 'multiup.io / multiup.org', defaultMode: 'torbox_nexus' },
+    { key: 'playstation', name: 'PlayStation CDN', domain: '*.dl.playstation.net (.pkg)', defaultMode: 'nexus_only' }
+  ];
+
+  let learnedHosters = [];
+  let learnedOriginSitesMap = {};
+
+  const LEARNED_NON_FILE_PATH = /^\/(?:login|signin|signup|register|logout|account|profile|settings|faq|help|support|contact|about|terms|tos|privacy|dmca|abuse|copyright|pricing|plans|premium|upgrade|affiliates?|earn|resellers?|news|blog|forum|forums|category|categories|tag|tags|search|page|wp-admin|wp-login|wp-content|wp-includes|assets|static|css|js|img|images|fonts|cdn-cgi|api)(?:\/|$|\?)/i;
+
+  function extractRootDomainContent(urlOrHost) {
+    if (!urlOrHost || typeof urlOrHost !== 'string') return '';
+    let host = urlOrHost.trim().toLowerCase();
+    if (host.includes('://')) {
+      try { host = new URL(host).hostname.toLowerCase(); } catch (e) { return ''; }
+    }
+    host = host.replace(/^www\./i, '').replace(/:\d+$/, '');
+    if (!host || !host.includes('.')) return '';
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return parts.join('.');
+    const twoPart = new Set(['co.uk', 'org.uk', 'com.br', 'net.br', 'org.br', 'co.jp', 'com.au', 'com.nz', 'com.mx']);
+    const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+    if (twoPart.has(lastTwo) && parts.length >= 3) return `${parts[parts.length - 3]}.${lastTwo}`;
+    return lastTwo;
+  }
+
+  function classifyLearnedPatternContent(urlStr) {
+    try {
+      const u = new URL(urlStr);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      const p = u.pathname || '/';
+      const s = u.search || '';
+      if (LEARNED_NON_FILE_PATH.test(p)) return null;
+      if (/\.(?:zip|rar|7z|nsp|xci|nsz|pkg|iso|tar|gz|bz2|xz|apk|dmg|exe|msi|mp4|mkv|avi|\d{3})(?:[?#]|$)/i.test(p)) return 'direct_archive';
+      const pref = p.match(/^\/(f|d|v|u|s|dl|file|files|download|view|mirror|folder)\/([a-zA-Z0-9_-]{4,})(?:\/|$)/i);
+      if (pref) return `prefix:${pref[1].toLowerCase()}`;
+      if (/^\/(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{10,16}(?:\/|\.html?)?$/i.test(p)) return 'xfs_code';
+      if (/^\/(?=[a-zA-Z0-9_-]*\d)(?=[a-zA-Z0-9_-]*[a-zA-Z])[a-zA-Z0-9_-]{6,24}(?:\/[^/?#]+\.[a-z0-9]{2,5})?$/i.test(p)) return 'root_code';
+      if ((p === '/' || p === '') && /^\?[a-zA-Z0-9_-]{6,40}(?:&|$)/.test(s)) return 'query_code';
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function matchLearnedHosterContent(urlStr) {
+    if (!urlStr || !learnedHosters.length) return null;
+    const domain = extractRootDomainContent(urlStr);
+    if (!domain) return null;
+    const found = learnedHosters.find(h => h && h.domain === domain);
+    if (!found) return null;
+    const pat = classifyLearnedPatternContent(urlStr);
+    if (!pat) return null;
+    if (Array.isArray(found.patterns) && found.patterns.length > 0) {
+      if (!found.patterns.includes(pat) && pat !== 'direct_archive') return null;
+    }
+    return found;
+  }
+
+  function applyAdaptiveProfileInContent(profile) {
+    if (!profile || profile.enabled === false) {
+      learnedHosters = [];
+      learnedOriginSitesMap = {};
+      return;
+    }
+    learnedHosters = Array.isArray(profile.learnedHosters) ? profile.learnedHosters : [];
+    const nextMap = {};
+    if (Array.isArray(profile.learnedOriginSites)) {
+      profile.learnedOriginSites.forEach(s => {
+        if (s && s.domain) nextMap[s.domain] = s;
+      });
+    }
+    learnedOriginSitesMap = nextMap;
+  }
+
+  function buildElementSelectorHint(el) {
+    if (!el || !el.tagName) return '';
+    try {
+      const tag = el.tagName.toLowerCase();
+      if (el.getAttribute && el.getAttribute('data-href')) return `${tag}[data-href]`;
+      if (el.getAttribute && el.getAttribute('data-url')) return `${tag}[data-url]`;
+      const clsList = Array.from(el.classList || [])
+        .filter(c => c && c.length <= 28 && !/^(active|hover|focus|visited|btn-sm|btn-lg|w-\d+|p-\d+|m-\d+)$/i.test(c))
+        .slice(0, 2);
+      if (clsList.length > 0) return `${tag}.${clsList.join('.')}`;
+      return tag;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function buildDefaultRoutingModes() {
+    const map = {};
+    ROUTING_SERVICES_LIST.forEach(s => { map[s.key] = s.defaultMode; });
+    return map;
+  }
+
+  function resolveServiceKeyFromItemOrUrl(item, fallbackUrl = '') {
+    const svc = String((item && item.service) || '').toLowerCase();
+    const u = String((item && (item.url || item.sourceUrl || item.directUrl || item.downloadUrl)) || fallbackUrl || '').toLowerCase();
+    if (svc.includes('datanodes') || u.includes('datanodes.to') || u.includes('datanodes.')) return 'datanodes';
+    if (svc.includes('1fichier') || u.includes('1fichier.com')) return '1fichier';
+    if (svc.includes('filekeeper') || u.includes('filekeeper.net') || u.includes('filekeeper.')) return 'filekeeper';
+    if (svc.includes('rapidgator') || u.includes('rapidgator') || u.includes('rg.to')) return 'rapidgator';
+    if (svc === 'mega' || u.includes('mega.nz') || u.includes('mega.co.nz') || u.includes('mega.io')) return 'mega';
+    if (svc.includes('megaup') || u.includes('megaup.net')) return 'megaup';
+    if (svc.includes('torrent') || svc.includes('torbox') || u.startsWith('magnet:?') || u.includes('.torrent')) return 'torrent';
+    if (svc.includes('mediafire') || u.includes('mediafire.com')) return 'mediafire';
+    if (svc.includes('google drive') || svc === 'gdrive' || u.includes('drive.google.com') || u.includes('docs.google.com')) return 'gdrive';
+    if (svc.includes('gofile') || u.includes('gofile.io')) return 'gofile';
+    if (svc.includes('bunkr') || u.includes('bunkr') || u.includes('balbums')) return 'bunkr';
+    if (svc.includes('pixeldrain') || u.includes('pixeldrain.com')) return 'pixeldrain';
+    if (svc.includes('terabox') || u.includes('terabox') || u.includes('1024tera') || u.includes('freeterabox') || u.includes('gibibox') || u.includes('4funbox')) return 'terabox';
+    if (svc.includes('onedrive') || u.includes('onedrive') || u.includes('1drv.ms') || u.includes('sharepoint')) return 'onedrive';
+    if (svc === 'send' || u.includes('send.cm') || u.includes('send.now') || u.includes('sendit.cloud')) return 'send';
+    if (svc.includes('vik1ng') || svc.includes('viking') || u.includes('vik1ngfile') || u.includes('vik1ngf1le') || u.includes('vikingfile')) return 'vik1ngfile';
+    if (svc.includes('filester') || u.includes('filester.') || u.includes('fsc2.cdn.cr')) return 'filester';
+    if (svc.includes('fileditch') || u.includes('fileditch') || u.includes('blehpooffileditchvids')) return 'fileditch';
+    if (svc.includes('turbo') || u.includes('turbo.cr') || u.includes('turbocdn')) return 'turbo';
+    if (svc.includes('drime') || u.includes('drime.cloud')) return 'drime';
+    if (svc.includes('multiup') || u.includes('multiup.io') || u.includes('multiup.org')) return 'multiup';
+    if (svc.includes('playstation') || u.includes('dl.playstation.net') || /\.pkg(?:[?#]|$)/i.test(u)) return 'playstation';
+    const mh = matchLearnedHosterContent(u);
+    if (mh && mh.domain) return `learned:${mh.domain}`;
+    return 'generic';
+  }
+
+  function getServiceDisplayNameByKey(svcKey, fallbackUrl = '') {
+    if (String(svcKey || '').startsWith('learned:')) {
+      const dom = String(svcKey).slice('learned:'.length);
+      const mh = learnedHosters.find(h => h && h.domain === dom) || (fallbackUrl ? matchLearnedHosterContent(fallbackUrl) : null);
+      if (mh && mh.displayName) return mh.displayName;
+      return dom || 'Hoster Aprendido';
+    }
+    const found = ROUTING_SERVICES_LIST.find(s => s.key === svcKey);
+    return found ? found.name : 'Download Direto';
+  }
+
+  function unwrapEmbeddedHosterUrl(rawHref) {
+    if (!rawHref || typeof rawHref !== 'string') return '';
+    if (isSupportedHosterLinkUrl(rawHref)) return rawHref;
+    try {
+      const u = new URL(rawHref, window.location.href);
+      const paramNames = ['url', 'u', 'link', 'go', 'to', 'dest', 'target', 'redirect', 'r', 'out'];
+      for (const pName of paramNames) {
+        const val = u.searchParams.get(pName);
+        if (!val) continue;
+        const trimmed = val.trim();
+        if (/^https?:\/\//i.test(trimmed) && isSupportedHosterLinkUrl(trimmed)) {
+          return trimmed;
+        }
+        try {
+          const decoded = decodeURIComponent(trimmed);
+          if (/^https?:\/\//i.test(decoded) && isSupportedHosterLinkUrl(decoded)) {
+            return decoded;
+          }
+        } catch (eDec) {}
+        if (/^aHR0cDovL|^aHR0cHM6Ly9/.test(trimmed)) {
+          try {
+            const b64 = atob(trimmed.replace(/-/g, '+').replace(/_/g, '/'));
+            if (/^https?:\/\//i.test(b64) && isSupportedHosterLinkUrl(b64)) {
+              return b64;
+            }
+          } catch (eB64) {}
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function isSupportedHosterLinkUrl(href) {
+    if (!href || typeof href !== 'string') return false;
+    const lower = href.toLowerCase();
+    if (lower.startsWith('magnet:?')) return true;
+    try {
+      const u = new URL(href);
+      const h = u.hostname.toLowerCase();
+      const p = u.pathname || '';
+      // Codigos XFileSharing (10-16 chars alfanumericos com letras + digitos) — impede falsos positivos em paginas HTML do site (/account, /affiliates, /support, etc.)
+      const isXfsFileCode = (pathStr) => /^\/(?:d\/|f\/)?(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{10,16}(?:\/|$)/i.test(pathStr);
+      if (h.includes('datanodes.to') && isXfsFileCode(p)) return true;
+      if (h.includes('1fichier.com') && (u.search.length > 4 || p.includes('/dir/'))) return true;
+      if (h.includes('filekeeper.net') && isXfsFileCode(p)) return true;
+      if ((h.includes('rapidgator.') || h === 'rg.to') && /\/(file|folder)\/[a-z0-9]+/i.test(p)) return true;
+      if ((h.includes('mega.nz') || h.includes('mega.co.nz') || h.includes('mega.io')) && /\/(file|folder)\//i.test(p)) return true;
+      if (h.includes('megaup.net') && /^\/[a-z0-9_-]{4,}/i.test(p) && !/^\/(login|register|account|faq|terms|privacy|contact|support)\b/i.test(p)) return true;
+      if (h.includes('mediafire.com') && /\/(file|file_premium|folder|download)\//i.test(p)) return true;
+      if (h.includes('drive.google.com') && (/\/file\/d\//i.test(p) || /\/folders\//i.test(p) || u.search.includes('id='))) return true;
+      if (h.includes('gofile.io') && /\/d\//i.test(p)) return true;
+      if ((h.includes('bunkr') || h.includes('balbums')) && /\/(a|f|v|i|d)\//i.test(p)) return true;
+      if (h.includes('pixeldrain.com') && /\/(u|l|api\/file)\//i.test(p)) return true;
+      if ((h.includes('terabox') || h.includes('1024tera') || h.includes('freeterabox') || h.includes('gibibox') || h.includes('4funbox')) && (/\/s\//i.test(p) || u.search.includes('surl='))) return true;
+      if ((h.includes('send.cm') || h.includes('send.now') || h.includes('sendit.cloud')) && (/^\/s\/[a-z0-9_-]+/i.test(p) || isXfsFileCode(p))) return true;
+      if ((h.includes('vik1ngfile') || h.includes('vik1ngf1le') || h.includes('vikingfile')) && /\/(f|d)\//i.test(p)) return true;
+      if (h.includes('filester.') && /\/d\//i.test(p)) return true;
+      if (h.includes('fileditch') && /\/file\//i.test(p)) return true;
+      if (h.includes('turbo.cr') && /\/(a|v|d)\//i.test(p)) return true;
+      if (h.includes('drime.cloud') && /\/drive\/s\//i.test(p)) return true;
+      if ((h.includes('multiup.io') || h.includes('multiup.org')) && /\/(?:(?:fr|en)\/)?(?:(?:mirror|download|project)\/)?[a-f0-9]{32}/i.test(p)) return true;
+      if (h.includes('dl.playstation.net') && /\.pkg$/i.test(p)) return true;
+      if (matchLearnedHosterContent(href)) return true;
+    } catch (e) {}
+    return false;
+  }
+
   let currentSettings = {
     monitoringMode: 'supported',
     hudState: 'compact',
     downloadEngine: 'bridge',
     downloadOnlyViaExtension: false,
-    telemetryEnabled: true
+    telemetryEnabled: true,
+    autoCaptureEnabled: false,
+    serviceRoutingModes: buildDefaultRoutingModes()
   };
+
+  let isDesktopBridgeOnline = false;
+  const tabAutoCapturedUrls = new Set();
+
+  function getEffectiveRoutingStage(svcKey) {
+    const map = currentSettings.serviceRoutingModes || buildDefaultRoutingModes();
+    if (map && map[svcKey]) return map[svcKey];
+    if (String(svcKey || '').startsWith('learned:')) return 'torbox_nexus';
+    const def = ROUTING_SERVICES_LIST.find(s => s.key === svcKey);
+    return def ? def.defaultMode : 'nexus_only';
+  }
+
+  function refreshDesktopOnlineState(cb) {
+    try {
+      chrome.runtime.sendMessage({ action: 'CHECK_BRIDGE_STATUS' }, (res) => {
+        if (chrome.runtime.lastError) {
+          isDesktopBridgeOnline = false;
+        } else {
+          isDesktopBridgeOnline = !!(res && res.connected);
+        }
+        if (typeof cb === 'function') cb(isDesktopBridgeOnline);
+      });
+    } catch (e) {
+      isDesktopBridgeOnline = false;
+      if (typeof cb === 'function') cb(false);
+    }
+  }
+
+  function showAutoCaptureToast(count, stage, sampleName) {
+    const existing = getNexusRootElement('nexus-autocapture-toast');
+    if (existing) existing.remove();
+
+    const isTorbox = stage === 'torbox_nexus';
+    const accent = isTorbox ? '#a78bfa' : '#38bdf8';
+    const modeLabel = isTorbox ? 'Torbox + Nexus Downloader' : 'Somente Nexus Downloader';
+
+    const toast = document.createElement('div');
+    toast.id = 'nexus-autocapture-toast';
+    toast.style.cssText = `
+      position: fixed;
+      bottom: 24px;
+      left: 24px;
+      z-index: 2147483647;
+      background: linear-gradient(135deg, rgba(15, 23, 42, 0.96) 0%, rgba(11, 15, 25, 0.98) 100%);
+      border: 1px solid ${accent};
+      border-radius: 12px;
+      padding: 12px 16px;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+      max-width: 380px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    `;
+    toast.innerHTML = `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <strong style="font-size:0.84rem; color:${accent}; font-weight:700;">Captura Automática Nexus (${modeLabel})</strong>
+        <button type="button" id="nexus-auto-toast-close" style="background:transparent; border:none; color:#94a3b8; cursor:pointer; font-size:0.9rem; padding:0 4px;">x</button>
+      </div>
+      <div style="font-size:0.78rem; color:#cbd5e1; line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+        ${count > 1 ? `${count} arquivos enviados e iniciados automaticamente no Nexus PC.` : `${sampleName || 'Link'} enviado e iniciado automaticamente no Nexus PC.`}
+      </div>
+    `;
+    getNexusShadowRoot().appendChild(toast);
+    const btnClose = toast.querySelector('#nexus-auto-toast-close');
+    if (btnClose) btnClose.onclick = () => toast.remove();
+    setTimeout(() => { if (toast.parentNode) toast.remove(); }, 5500);
+  }
+
+  function triggerAutoCaptureIfEnabled(itemsToCapture) {
+    if (!currentSettings.autoCaptureEnabled || currentSettings.monitoringMode === 'disabled') return;
+    if (!Array.isArray(itemsToCapture) || itemsToCapture.length === 0) return;
+
+    const candidates = [];
+    for (const it of itemsToCapture) {
+      // Em paginas de espelhos do MultiUp, a captura automatica seleciona apenas o espelho principal (#1) com lista de backups (evita baixar 4 copias do mesmo arquivo)
+      if (it.isMultiUpMirror && !it.isPrimaryMultiUpMirror) continue;
+      const targetUrl = it.url || it.sourceUrl || it.directUrl || it.downloadUrl || '';
+      if (!targetUrl) continue;
+      const svcKey = resolveServiceKeyFromItemOrUrl(it, targetUrl);
+      // Captura automatica atua ESTRITAMENTE em sites suportados + DataNodes
+      if (!svcKey || svcKey === 'generic') continue;
+      const stage = getEffectiveRoutingStage(svcKey);
+      if (stage === 'disabled') continue;
+      const dedupeKey = `${svcKey}::${targetUrl}`;
+      if (tabAutoCapturedUrls.has(dedupeKey)) continue;
+      candidates.push({ ...it, routingMode: stage, _dedupeKey: dedupeKey });
+    }
+    if (candidates.length === 0) return;
+
+    // Verifica ao vivo se o Nexus Desktop esta aberto; se estiver fechado, nao captura nem inicia nada
+    refreshDesktopOnlineState((online) => {
+      if (!online) return;
+      const fresh = candidates.filter(c => !tabAutoCapturedUrls.has(c._dedupeKey));
+      if (fresh.length === 0) return;
+      fresh.forEach(c => tabAutoCapturedUrls.add(c._dedupeKey));
+
+      const payloadItems = fresh.map(({ _dedupeKey, ...rest }) => rest);
+      chrome.runtime.sendMessage({ action: 'AUTO_CAPTURE_ITEMS', items: payloadItems }, (res) => {
+        if (chrome.runtime.lastError || !res || !res.success) return;
+        const first = payloadItems[0];
+        showAutoCaptureToast(res.count || payloadItems.length, first.routingMode, first.filename || first.name || '');
+      });
+    });
+  }
 
   let detectedFiles = [];
   let downloadProgressState = {
@@ -404,50 +737,279 @@
     </svg>
   `;
 
-  // Carregar configurações e inicializar
+  // Carregar configurações e inicializar (com suporte seguro a document_start para interceptar cliques sem abrir abas)
   chrome.storage.local.get([
     'monitoringMode',
     'hudState',
     'hudHiddenTabs',
     'downloadEngine',
-    'downloadOnlyViaExtension'
+    'downloadOnlyViaExtension',
+    'autoCaptureEnabled',
+    'serviceRoutingModes',
+    'bridgeDesktopOnline',
+    'nexusAdaptiveProfile'
   ], (res) => {
+    if (res.nexusAdaptiveProfile) {
+      applyAdaptiveProfileInContent(res.nexusAdaptiveProfile);
+    }
     if (res.monitoringMode) currentSettings.monitoringMode = res.monitoringMode;
     if (res.hudState) currentSettings.hudState = res.hudState;
     if (res.downloadEngine) currentSettings.downloadEngine = res.downloadEngine;
     if (res.downloadOnlyViaExtension !== undefined) currentSettings.downloadOnlyViaExtension = res.downloadOnlyViaExtension;
+    currentSettings.autoCaptureEnabled = res.autoCaptureEnabled === true;
+    if (res.bridgeDesktopOnline === true) isDesktopBridgeOnline = true;
+    if (res.serviceRoutingModes && typeof res.serviceRoutingModes === 'object') {
+      currentSettings.serviceRoutingModes = { ...buildDefaultRoutingModes(), ...res.serviceRoutingModes };
+    }
 
     if (currentSettings.monitoringMode === 'disabled') {
       return; // Extensão desativada
     }
 
-    // Executar escaneamento da página
-    scanPage();
+    refreshDesktopOnlineState();
+    setInterval(() => {
+      if (currentSettings.autoCaptureEnabled) {
+        refreshDesktopOnlineState();
+      }
+    }, 10000);
+    window.addEventListener('focus', () => {
+      if (currentSettings.autoCaptureEnabled) refreshDesktopOnlineState();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && currentSettings.autoCaptureEnabled) refreshDesktopOnlineState();
+    });
 
-    // Monitorar navegacao SPA (ex: Google Drive abrindo subpastas sem reload)
-    const handleSpaNav = () => {
-      if (window.location.href !== lastScannedUrl) {
-        lastScannedUrl = window.location.href;
-        detectedFiles = [];
-        selectedItemIds.clear();
-        expandedExtFolders.clear();
-        initializedFolderTreeKey = '';
-        updateHudInitialStats();
-        scanPage();
+    // Extrai URL suportada a partir do alvo clicado (suporta <a>, Shadow DOM via composedPath, data-href, data-url e onclick)
+    const extractClickedSupportedLink = (evt) => {
+      const pathNodes = typeof evt.composedPath === 'function' ? evt.composedPath() : [];
+      const candidates = pathNodes.length > 0 ? pathNodes : [evt.target];
+      for (const node of candidates) {
+        if (!node || node.nodeType !== 1) continue;
+        if (node.tagName === 'A' && node.href) {
+          const resolvedA = unwrapEmbeddedHosterUrl(node.href);
+          if (resolvedA) return { href: resolvedA, el: node };
+        }
+        const dataHref = (node.getAttribute && (node.getAttribute('data-href') || node.getAttribute('data-url') || node.getAttribute('data-link'))) || '';
+        if (dataHref) {
+          const resolvedData = unwrapEmbeddedHosterUrl(dataHref);
+          if (resolvedData) return { href: resolvedData, el: node };
+        }
+        const onclickAttr = (node.getAttribute && node.getAttribute('onclick')) || '';
+        if (onclickAttr) {
+          const mUrl = onclickAttr.match(/https?:\/\/[^\s'"`<>)]+/i);
+          if (mUrl) {
+            const resolvedOnclick = unwrapEmbeddedHosterUrl(mUrl[0]);
+            if (resolvedOnclick) return { href: resolvedOnclick, el: node };
+          }
+        }
+      }
+      if (evt.target && evt.target.closest) {
+        const anchor = evt.target.closest('a[href]');
+        if (anchor && anchor.href) {
+          const resolvedClosest = unwrapEmbeddedHosterUrl(anchor.href);
+          if (resolvedClosest) return { href: resolvedClosest, el: anchor };
+        }
+      }
+      return null;
+    };
+
+    // Interceptacao silenciosa de cliques na fase de captura da janela (executa ANTES de React/Next.js e antes de abrir nova aba)
+    // SOMENTE quando Captura Automatica estiver ativa E o Nexus Desktop estiver aberto no PC
+    window.addEventListener('click', (e) => {
+      if (!currentSettings.autoCaptureEnabled || !isDesktopBridgeOnline) return;
+      if (e.__nexusCapturedClick || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+
+      const found = extractClickedSupportedLink(e);
+      if (!found || !found.href) return;
+      const href = found.href.split('#')[0];
+      const anchor = found.el;
+
+      const svcKey = resolveServiceKeyFromItemOrUrl(null, href);
+      if (!svcKey || svcKey === 'generic') return;
+      const stage = getEffectiveRoutingStage(svcKey);
+      if (stage === 'disabled') return;
+
+      e.__nexusCapturedClick = true;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      let guessedName = '';
+      try {
+        const uClick = new URL(href);
+        guessedName = decodeURIComponent(uClick.pathname.split('/').filter(Boolean).pop() || '');
+        if ((uClick.hostname.toLowerCase().includes('rapidgator.') || uClick.hostname.toLowerCase() === 'rg.to') && /\.html?$/i.test(guessedName)) {
+          guessedName = guessedName.replace(/\.html?$/i, '');
+        }
+      } catch (eNm) {}
+      const svcName = getServiceDisplayNameByKey(svcKey, href);
+      const safeSvcPrefix = (svcKey === 'send' ? 'Send' : svcName.split('/')[0].replace(/[^a-zA-Z0-9._-]+/g, '').trim()) || 'Link';
+      const rawAnchorText = (anchor.innerText || anchor.textContent || '').replace(/\s+/g, ' ').trim();
+      const isGenericBtnText = !rawAnchorText || /^(download(\s*now|\s*here|\s*link)?|free\s*download|baixar(\s*agora)?|click\s*here|clique\s*aqui|mirror\s*\d*|part\s*\d*|parte\s*\d*|link\s*\d*|get\s*file)$/i.test(rawAnchorText);
+
+      // Extrai contexto da pagina de origem (titulo do jogo/arquivo + numero da parte + sufixos aprendidos do site) para nunca mostrar apenas "Send_xxxx"
+      const extractPageContextName = () => {
+        try {
+          const curOriginRoot = extractRootDomainContent(window.location.hostname);
+          const learnedSite = curOriginRoot ? learnedOriginSitesMap[curOriginRoot] : null;
+          const cleanTitle = (t) => {
+            let out = String(t || '');
+            if (learnedSite && Array.isArray(learnedSite.titleSuffixes)) {
+              for (const sfx of learnedSite.titleSuffixes) {
+                if (sfx && out.toLowerCase().endsWith(sfx.toLowerCase())) {
+                  out = out.slice(0, out.length - sfx.length).trim();
+                }
+              }
+            }
+            return out
+              .replace(/\s*[\|\-–—]\s*(nswvault|nxbrew|ziperto|nsw2u|switch|rom|download|free|direct|links?|send\.now|send\.cm|datanodes).*$/i, '')
+              .replace(/\b(?:free\s*download|download\s*links?|rom\s*nsp\s*xci)\b/gi, '')
+              .replace(/[\\/:*?"<>|]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          };
+
+          // 1. Verifica atributo download/title ou arquivo com extensao explicita no card pai do botao
+          const directAttr = (anchor.getAttribute && (anchor.getAttribute('download') || anchor.getAttribute('title') || anchor.getAttribute('data-filename'))) || '';
+          if (directAttr && /\.(?:zip|rar|7z|iso|nsp|xci|nup|pkg|mp4|mkv|avi|pdf|exe|msi|bin|\d{3,4})$/i.test(directAttr.trim())) {
+            return { name: directAttr.trim(), folderName: null };
+          }
+
+          let cardPartLabel = '';
+          let cardRealFile = '';
+          let curEl = anchor.parentElement;
+          for (let depth = 0; depth < 6 && curEl && curEl !== document.body; depth++) {
+            const cardTxt = (curEl.innerText || '').trim();
+            if (cardTxt && cardTxt.length <= 600) {
+              if (!cardRealFile) {
+                const fileM = cardTxt.match(/([A-Za-z0-9][A-Za-z0-9\s._()\[\]-]{3,110}\.(?:zip|rar|7z|iso|nsp|xci|nup|pkg|mp4|mkv)(?:\.\d{3,4})?)/i);
+                if (fileM && fileM[1]) cardRealFile = fileM[1].replace(/\s+/g, ' ').trim();
+              }
+              if (!cardPartLabel) {
+                const partM = cardTxt.match(/\b(?:part|parte|disc|cd)[\s._-]*(\d{1,3})\b/i) || cardTxt.match(/(?:^|\s)#(\d{1,3})(?:\s|$)/);
+                if (partM && partM[1]) cardPartLabel = `Part ${parseInt(partM[1], 10)}`;
+              }
+              if (cardRealFile || cardPartLabel) break;
+            }
+            curEl = curEl.parentElement;
+          }
+          if (cardRealFile) return { name: cardRealFile, folderName: null };
+
+          // 2. Titulo principal da pagina (h1 > og:title > document.title)
+          const h1El = document.querySelector('h1');
+          const ogMeta = document.querySelector('meta[property="og:title"]');
+          const candidateTitles = [
+            h1El ? h1El.innerText : '',
+            ogMeta ? ogMeta.getAttribute('content') : '',
+            document.title || ''
+          ];
+          let pageTitle = '';
+          for (const rawT of candidateTitles) {
+            const ct = cleanTitle(rawT);
+            if (ct && ct.length >= 3 && !/^(send|datanodes|download|home|index|file|loading|just a moment)$/i.test(ct)) {
+              pageTitle = ct.slice(0, 90);
+              break;
+            }
+          }
+
+          if (pageTitle) {
+            const suffix = cardPartLabel ? ` - ${cardPartLabel}` : (guessedName ? ` (${guessedName})` : '');
+            return { name: `${pageTitle}${suffix}`, folderName: pageTitle };
+          }
+          if (cardPartLabel) {
+            return { name: `${safeSvcPrefix} ${cardPartLabel} (${guessedName || Date.now()})`, folderName: null };
+          }
+        } catch (eCtx) {}
+        return { name: '', folderName: null };
+      };
+
+      const ctxInfo = extractPageContextName();
+      const resolvedClickName = (guessedName && /\.[a-z0-9]{2,5}$/i.test(guessedName))
+        ? guessedName
+        : (ctxInfo.name || (!isGenericBtnText ? rawAnchorText.slice(0, 90) : `${safeSvcPrefix}_${guessedName || Date.now()}`));
+      const clickItem = {
+        url: href,
+        sourceUrl: href,
+        originalUrl: href,
+        directUrl: href,
+        downloadUrl: href,
+        originPageUrl: window.location.href,
+        originPageTitle: document.title || '',
+        selectorHint: buildElementSelectorHint(anchor),
+        filename: resolvedClickName,
+        folderName: ctxInfo.folderName || null,
+        service: svcName,
+        type: getFileType(resolvedClickName || href),
+        routingMode: stage
+      };
+
+      chrome.runtime.sendMessage({ action: 'AUTO_CAPTURE_ITEMS', items: [clickItem] }, (res) => {
+        if (chrome.runtime.lastError || !res || !res.success) {
+          // Se o Nexus fechou entre o ultimo ping e o clique, abre o link normalmente no navegador
+          if (res && res.offline) {
+            isDesktopBridgeOnline = false;
+            window.open(href, (anchor && anchor.target) || '_self');
+          }
+          return;
+        }
+        showAutoCaptureToast(1, stage, clickItem.filename);
+      });
+    }, true);
+
+    const startPageMonitoring = () => {
+      scanPage();
+
+      // Monitorar navegacao SPA (ex: Google Drive abrindo subpastas sem reload)
+      const handleSpaNav = () => {
+        if (window.location.href !== lastScannedUrl) {
+          lastScannedUrl = window.location.href;
+          detectedFiles = [];
+          selectedItemIds.clear();
+          expandedExtFolders.clear();
+          initializedFolderTreeKey = '';
+          updateHudInitialStats();
+          scanPage();
+        }
+      };
+      window.addEventListener('popstate', handleSpaNav);
+      window.addEventListener('hashchange', handleSpaNav);
+      if (window.location.hostname.toLowerCase().includes('drive.google.com')) {
+        setInterval(handleSpaNav, 1200);
       }
     };
-    window.addEventListener('popstate', handleSpaNav);
-    window.addEventListener('hashchange', handleSpaNav);
-    if (window.location.hostname.toLowerCase().includes('drive.google.com')) {
-      setInterval(handleSpaNav, 1200);
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startPageMonitoring, { once: true });
+    } else {
+      startPageMonitoring();
     }
   });
 
   // Atualizar quando configurações mudarem em tempo real
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local') {
+      if (changes.bridgeDesktopOnline !== undefined) {
+        isDesktopBridgeOnline = changes.bridgeDesktopOnline.newValue === true;
+      }
+      if (changes.nexusAdaptiveProfile) {
+        applyAdaptiveProfileInContent(changes.nexusAdaptiveProfile.newValue);
+      }
       if (changes.downloadEngine) currentSettings.downloadEngine = changes.downloadEngine.newValue;
       if (changes.downloadOnlyViaExtension !== undefined) currentSettings.downloadOnlyViaExtension = changes.downloadOnlyViaExtension.newValue;
+      if (changes.autoCaptureEnabled !== undefined) {
+        currentSettings.autoCaptureEnabled = changes.autoCaptureEnabled.newValue === true;
+        if (currentSettings.autoCaptureEnabled) {
+          refreshDesktopOnlineState(() => {
+            if (detectedFiles && detectedFiles.length > 0) {
+              const curPageSvc = resolveServiceKeyFromItemOrUrl(null, window.location.href);
+              if (curPageSvc !== 'generic') triggerAutoCaptureIfEnabled(detectedFiles);
+            }
+          });
+        }
+      }
+      if (changes.serviceRoutingModes && changes.serviceRoutingModes.newValue) {
+        currentSettings.serviceRoutingModes = { ...buildDefaultRoutingModes(), ...changes.serviceRoutingModes.newValue };
+      }
       updateActionButtonsText();
     }
   });
@@ -538,6 +1100,11 @@
       sendResponse({ success: true });
       return;
     }
+    if (msg.action === 'SHOW_AUTO_CAPTURE_TOAST') {
+      showAutoCaptureToast(msg.count || 1, msg.stage || 'torbox_nexus', msg.sampleName || '');
+      sendResponse({ success: true });
+      return;
+    }
   });
 
   function showNexusBridgeOfflineNotification(message) {
@@ -596,6 +1163,7 @@
       host.includes('mediafire.com') ||
       host.includes('send.cm') ||
       host.includes('send.now') ||
+      host.includes('sendit.cloud') ||
       host.includes('terabox') ||
       host.includes('1024tera') ||
       host.includes('freeterabox') ||
@@ -624,6 +1192,12 @@
     const hasTorrents = url.includes('torbox.app') ||
       document.querySelector('a[href^="magnet:"]') ||
       document.querySelector('a[href*=".torrent"]');
+
+    // Estagio 3 ("Nao Capturar"): se o site atual estiver desativado nas regras por servico, ignora completamente
+    const currentPageSvcKey = resolveServiceKeyFromItemOrUrl(null, url);
+    if (currentPageSvcKey !== 'generic' && getEffectiveRoutingStage(currentPageSvcKey) === 'disabled') {
+      return;
+    }
 
     if (currentSettings.monitoringMode === 'supported' && !isSupportedHoster) {
       return;
@@ -1131,9 +1705,14 @@
     if (host.includes('datanodes')) {
       const fileActionsEl = document.querySelector('file-actions');
       let realNameFromFa = '';
+      let codeFromFa = '';
       if (fileActionsEl) {
         const faLink = fileActionsEl.getAttribute('link') || '';
         if (faLink) {
+          const faCodeMatch = faLink.match(/datanodes\.to\/([a-zA-Z0-9_-]+)/i);
+          if (faCodeMatch && faCodeMatch[1] && faCodeMatch[1] !== 'download') {
+            codeFromFa = faCodeMatch[1];
+          }
           const parts = faLink.split('/');
           if (parts.length > 0) {
             realNameFromFa = decodeURIComponent(parts[parts.length - 1] || '').trim();
@@ -1144,6 +1723,22 @@
       const scanCard = document.getElementById('scanCard');
       const dlCountdown = document.querySelector('download-countdown');
       const headerTitleEl = document.querySelector('.authBG + .container .text-white.text-xl, .authBG + .container .font-bold');
+      const idInputEl = document.querySelector('input[name="id"]');
+      const refInputEl = document.querySelector('input[name="referer"]');
+
+      const urlCodeMatch = url.match(/datanodes\.to\/([a-zA-Z0-9_-]+)/i);
+      const urlCode = (urlCodeMatch && urlCodeMatch[1] && !/^(download|login|register|premium|faq|contact)$/i.test(urlCodeMatch[1])) ? urlCodeMatch[1] : '';
+      const refCodeMatch = refInputEl && refInputEl.value ? refInputEl.value.match(/datanodes\.to\/([a-zA-Z0-9_-]+)/i) : null;
+      const cookieCodeMatch = (document.cookie || '').match(/(?:^|;\s*)file_code=([a-zA-Z0-9_-]+)/i);
+
+      const realDnCode = (idInputEl && idInputEl.value && idInputEl.value.trim()) ||
+        (dlCountdown && dlCountdown.getAttribute('code')) ||
+        codeFromFa ||
+        (refCodeMatch && refCodeMatch[1] !== 'download' ? refCodeMatch[1] : '') ||
+        urlCode ||
+        (cookieCodeMatch ? cookieCodeMatch[1] : '');
+
+      const canonicalDnUrl = realDnCode ? `https://datanodes.to/${realDnCode}` : url;
 
       let candidateName = realNameFromFa ||
         (scanCard ? scanCard.getAttribute('data-scan-file') : '') ||
@@ -1164,24 +1759,29 @@
         }
       }
 
-      const cleanFilename = (candidateName || 'DataNodes_File')
+      const cleanFilename = (candidateName || (realDnCode ? `datanodes_${realDnCode}` : 'DataNodes_File'))
         .replace(/&#40;/g, '(')
         .replace(/&#41;/g, ')')
         .replace(/&amp;/g, '&')
         .trim();
 
       const sizeStr = scanCard ? scanCard.getAttribute('data-scan-size') : '';
-      if (!seenUrls.has(url)) {
-        seenUrls.add(url);
+      const rawSizeAttr = dlCountdown ? parseInt(dlCountdown.getAttribute('file-size') || '0', 10) : 0;
+      if (realDnCode && !seenUrls.has(canonicalDnUrl)) {
+        seenUrls.add(canonicalDnUrl);
         found.push({
-          id: 'datanodes_' + (url.split('/')[3] || Date.now()),
-          url: url,
-          sourceUrl: url,
-          directUrl: url,
-          downloadUrl: url,
+          id: `datanodes_${realDnCode}`,
+          fileId: realDnCode,
+          numericId: realDnCode,
+          url: canonicalDnUrl,
+          sourceUrl: canonicalDnUrl,
+          originalUrl: canonicalDnUrl,
+          directUrl: canonicalDnUrl,
+          downloadUrl: canonicalDnUrl,
           filename: cleanFilename,
-          size: 0,
-          sizeFormatted: sizeStr || 'Calculando...',
+          name: cleanFilename,
+          size: rawSizeAttr || 0,
+          sizeFormatted: rawSizeAttr ? formatBytes(rawSizeAttr) : (sizeStr || 'Calculando...'),
           service: 'DataNodes',
           type: getFileType(cleanFilename)
         });
@@ -1213,6 +1813,312 @@
           service: 'FileKeeper',
           type: getFileType(filename)
         });
+      }
+    }
+
+    // 2.68 Scanner Client-Side para Send.now / Send.cm / Sendit.cloud
+    if (host.includes('send.now') || host.includes('send.cm') || host.includes('sendit.cloud')) {
+      if (url.includes('/s/')) {
+        // Pasta Send.now / Send.cm
+        const folderRows = document.querySelectorAll('table tr a[href], .file-list a[href], a.tx-dark[href]');
+        folderRows.forEach(a => {
+          const href = a.href || '';
+          if (!href || !isSupportedHosterLinkUrl(href) || seenUrls.has(href)) return;
+          const lowerH = href.toLowerCase();
+          if (lowerH.includes('/s/') || lowerH.includes('/login') || lowerH.includes('/upload')) return;
+          seenUrls.add(href);
+          const fName = (a.innerText || '').trim() || href.split('/').pop() || 'Send_File';
+          const codeMatch = href.match(/\/(?:d\/)?([a-z0-9_-]{4,})(?:\/|$)/i);
+          const fCode = codeMatch ? codeMatch[1] : Date.now().toString();
+          found.push({
+            id: `send_${fCode}`,
+            fileId: `send_${fCode}`,
+            numericId: fCode,
+            url: href,
+            sendUrl: href,
+            sourceUrl: href,
+            originalUrl: href,
+            directUrl: href,
+            downloadUrl: href,
+            filename: fName,
+            name: fName,
+            service: 'Send',
+            type: getFileType(fName)
+          });
+        });
+      } else {
+        const idInput = document.querySelector('input[name="id"]');
+        const fnameInput = document.querySelector('input[name="fname"]');
+        const pathMatch = window.location.pathname.match(/^\/(?:d\/|f\/)?((?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{10,16})(?:\/|$)/i);
+        const rawCode = (idInput && idInput.value && idInput.value.trim()) || (pathMatch ? pathMatch[1] : '');
+
+        if (rawCode) {
+          const canonicalSendUrl = `${window.location.origin}/${rawCode}`;
+          const isPromoSendText = (s) => !s || /^(send\.now|send\.cm|download|free|login|register|sign\s*in|account|upgrade\s*now|pricing|features|monetization|help|video\s*streaming)/i.test(s) || /(?:download\s+limit|download\s+speeds|ad-free|unlimited\s+downloads|transfer\s+large\s+files|raise\s+your\s+limit)/i.test(s);
+
+          // Procura nome real com extensao no container central do Send.now (acima do input de link compartilhado)
+          let domFileLabel = '';
+          const candidateEls = Array.from(document.querySelectorAll('h6.modal-title, h1.file-name, .file-name, .filename, div, span, strong, p, h6, h5, h4, h3, h2, h1'));
+          for (const el of candidateEls) {
+            if (el.children && el.children.length > 2) continue;
+            const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!txt || txt.length < 4 || txt.length > 160 || isPromoSendText(txt)) continue;
+            if (/\.[a-z0-9]{2,5}(?:\.\d{3,4})?$/i.test(txt) && !/^https?:\/\//i.test(txt) && !txt.includes('send.now/')) {
+              domFileLabel = txt;
+              break;
+            }
+          }
+
+          // Extrai tamanho do botao "Download [5.0 GB]" se presente na pagina do Send.now
+          let sendSizeBytes = 0;
+          let sendSizeFormatted = '';
+          const dlBtns = Array.from(document.querySelectorAll('button, a.btn, input[type="submit"]'));
+          for (const b of dlBtns) {
+            const bTxt = (b.innerText || b.value || '').trim();
+            const szM = bTxt.match(/\[\s*([\d.,]+)\s*([KMGT]?B)\s*\]/i);
+            if (szM && szM[1] && szM[2]) {
+              sendSizeFormatted = `${szM[1]} ${szM[2].toUpperCase()}`;
+              const num = parseFloat(szM[1].replace(',', '.'));
+              const unit = szM[2].toUpperCase();
+              const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+              if (!isNaN(num) && num > 0) sendSizeBytes = Math.round(num * mult);
+              break;
+            }
+          }
+
+          const ogTitleMeta = document.querySelector('meta[property="og:title"]');
+          const ogTitle = ogTitleMeta ? (ogTitleMeta.getAttribute('content') || '').replace(/\s*[-|]\s*Send\.(?:now|cm).*$/i, '').replace(/^Download\s+/i, '').trim() : '';
+          const cleanTitle = (document.title || '').replace(/\s*[-|]\s*Send\.(?:now|cm).*$/i, '').replace(/^Download\s+/i, '').trim();
+
+          // Tambem extrai nome e tamanho caso a pagina esteja exibindo o aviso de cota diaria (10 GB / 24h)
+          let quotaFileName = '';
+          const pageTxtSend = (document.body && document.body.innerText) ? document.body.innerText : '';
+          const quotaMatch = pageTxtSend.match(/([^\n]{4,190}?)\s+is\s+([\d.,]+\s*(?:TB|GB|MB|KB))\s+and\s+you\s+have/i);
+          if (quotaMatch) {
+            const qName = quotaMatch[1].replace(/\.\.\.$/, '').trim();
+            if (qName && !isPromoSendText(qName) && !/bigger than what/i.test(qName)) {
+              quotaFileName = qName;
+            }
+            if (!sendSizeBytes && quotaMatch[2]) {
+              const qSzM = quotaMatch[2].match(/([\d.,]+)\s*([KMGT]?B)/i);
+              if (qSzM) {
+                sendSizeFormatted = `${qSzM[1]} ${qSzM[2].toUpperCase()}`;
+                const num = parseFloat(qSzM[1].replace(',', '.'));
+                const unit = qSzM[2].toUpperCase();
+                const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+                if (!isNaN(num) && num > 0) sendSizeBytes = Math.round(num * mult);
+              }
+            }
+          }
+
+          let candidateSendName = (fnameInput && fnameInput.value && fnameInput.value.trim()) || domFileLabel || '';
+          if (!candidateSendName && ogTitle && !isPromoSendText(ogTitle)) {
+            candidateSendName = ogTitle;
+          }
+          if (!candidateSendName && cleanTitle && !isPromoSendText(cleanTitle)) {
+            candidateSendName = cleanTitle;
+          }
+          if (!candidateSendName && quotaFileName) {
+            candidateSendName = quotaFileName;
+          }
+          const finalSendName = (candidateSendName || `send_${rawCode}`).replace(/[\\/:*?"<>|]/g, '_').trim();
+
+          if (!seenUrls.has(canonicalSendUrl)) {
+            seenUrls.add(canonicalSendUrl);
+            found.push({
+              id: `send_${rawCode}`,
+              fileId: `send_${rawCode}`,
+              numericId: rawCode,
+              url: canonicalSendUrl,
+              sendUrl: canonicalSendUrl,
+              sourceUrl: canonicalSendUrl,
+              originalUrl: canonicalSendUrl,
+              directUrl: canonicalSendUrl,
+              downloadUrl: canonicalSendUrl,
+              filename: finalSendName,
+              name: finalSendName,
+              size: sendSizeBytes,
+              sizeFormatted: sendSizeFormatted,
+              service: 'Send',
+              type: getFileType(finalSendName)
+            });
+          }
+        }
+      }
+    }
+
+    // 2.69 Scanner Client-Side para Rapidgator (rapidgator.net / rg.to / rapidgator.asia)
+    if (host.includes('rapidgator.') || host === 'rg.to') {
+      if (url.includes('/folder/')) {
+        const folderLinks = document.querySelectorAll('a[href*="/file/"]');
+        folderLinks.forEach(a => {
+          const href = (a.href || '').split('#')[0];
+          if (!href || !isSupportedHosterLinkUrl(href) || seenUrls.has(href)) return;
+          seenUrls.add(href);
+          const m = href.match(/\/file\/([a-zA-Z0-9]{6,40})(?:\/([^/?#]+))?/i);
+          const rgCode = m ? m[1].toLowerCase() : Date.now().toString();
+          let fName = '';
+          if (m && m[2]) {
+            try { fName = decodeURIComponent(m[2]); } catch (e) { fName = m[2]; }
+            fName = fName.replace(/\.html?$/i, '').trim();
+          }
+          if (!fName) {
+            fName = (a.innerText || '').replace(/\.html?$/i, '').trim() || `Rapidgator_${rgCode}`;
+          }
+          found.push({
+            id: `rapidgator_${rgCode}`,
+            fileId: rgCode,
+            numericId: rgCode,
+            url: href,
+            sourceUrl: href,
+            originalUrl: href,
+            directUrl: href,
+            downloadUrl: href,
+            filename: fName,
+            name: fName,
+            size: 0,
+            service: 'Rapidgator',
+            type: getFileType(fName)
+          });
+        });
+      } else {
+        const m = window.location.pathname.match(/\/file\/([a-zA-Z0-9]{6,40})(?:\/([^/?#]+))?/i);
+        if (m && m[1]) {
+          const rgCode = m[1].toLowerCase();
+          const canonicalRgUrl = window.location.href.split('#')[0];
+          let rgName = '';
+          if (m[2]) {
+            try { rgName = decodeURIComponent(m[2]); } catch (e) { rgName = m[2]; }
+            rgName = rgName.replace(/\.html?$/i, '').trim();
+          }
+          if (!rgName) {
+            const descrLink = document.querySelector('.file-descr a, .text-block.file-descr a');
+            if (descrLink && descrLink.innerText) {
+              rgName = descrLink.innerText.replace(/\.html?$/i, '').trim();
+            }
+          }
+          if (!rgName) {
+            const tClean = (document.title || '').replace(/^Download\s+file\s+/i, '').replace(/\.html?$/i, '').trim();
+            if (tClean && !/^rapidgator/i.test(tClean)) rgName = tClean;
+          }
+          const finalRgName = (rgName || `Rapidgator_${rgCode}`).replace(/[\\/:*?"<>|]/g, '_').trim();
+
+          let rgSize = 0;
+          let rgSizeFormatted = '';
+          const descrEl = document.querySelector('.file-descr, .text-block.file-descr');
+          const descrText = descrEl ? (descrEl.innerText || '') : '';
+          const szMatch = descrText.match(/File\s+size:\s*([\d.,]+)\s*([KMGT]?B)/i);
+          if (szMatch && szMatch[1] && szMatch[2]) {
+            rgSizeFormatted = `${szMatch[1]} ${szMatch[2].toUpperCase()}`;
+            const num = parseFloat(szMatch[1].replace(',', '.'));
+            const unit = szMatch[2].toUpperCase();
+            const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+            if (!isNaN(num) && num > 0) rgSize = Math.round(num * mult);
+          }
+
+          if (!seenUrls.has(canonicalRgUrl)) {
+            seenUrls.add(canonicalRgUrl);
+            found.push({
+              id: `rapidgator_${rgCode}`,
+              fileId: rgCode,
+              numericId: rgCode,
+              url: canonicalRgUrl,
+              sourceUrl: canonicalRgUrl,
+              originalUrl: canonicalRgUrl,
+              directUrl: canonicalRgUrl,
+              downloadUrl: canonicalRgUrl,
+              filename: finalRgName,
+              name: finalRgName,
+              size: rgSize,
+              sizeFormatted: rgSizeFormatted,
+              service: 'Rapidgator',
+              type: getFileType(finalRgName)
+            });
+          }
+        }
+      }
+    }
+
+    // 2.695 Scanner Client-Side para MultiUp (multiup.io / multiup.org)
+    if (host.includes('multiup.io') || host.includes('multiup.org')) {
+      const descMeta = document.querySelector('meta[name="description"]');
+      const descContent = descMeta ? (descMeta.getAttribute('content') || '') : '';
+      let muFileName = '';
+      let muSizeBytes = 0;
+      let muSizeFormatted = '';
+
+      const descM = descContent.match(/(?:Mirror\s+list|Liste\s+d'h[^"]*)\s+([^\s"]+)\s+\(([\d.,]+)\s*([KMGT]?B)\)/i);
+      if (descM) {
+        muFileName = descM[1].trim();
+        muSizeFormatted = `${descM[2]} ${descM[3].toUpperCase()}`;
+        const num = parseFloat(descM[2].replace(',', '.'));
+        const unit = descM[3].toUpperCase();
+        const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+        if (!isNaN(num) && num > 0) muSizeBytes = Math.round(num * mult);
+      }
+      if (!muFileName) {
+        const tM = (document.title || '').match(/(?:Mirror\s+list|Liste\s+d'h[^-]*?)\s+(.+?)\s+-\s+/i);
+        if (tM && tM[1]) muFileName = tM[1].trim();
+      }
+
+      const hostBtns = Array.from(document.querySelectorAll('a.host[link], a.host[href]'));
+      if (hostBtns.length > 0) {
+        // Na pagina de espelhos (/mirror/<hash>), lista os espelhos validos ordenados por prioridade
+        const mirrorEntries = [];
+        hostBtns.forEach(btn => {
+          const mUrl = (btn.getAttribute('link') || btn.href || '').trim();
+          if (!mUrl.startsWith('http') || mUrl.includes('/download-fast/')) return;
+          const validity = (btn.getAttribute('validity') || 'unknown').toLowerCase();
+          if (validity === 'invalid') return;
+          const nameHost = (btn.getAttribute('nameHost') || '').trim();
+          const svcKey = resolveServiceKeyFromItemOrUrl(null, mUrl);
+          const svcDisplay = svcKey !== 'generic' ? getServiceDisplayNameByKey(svcKey) : (nameHost || 'Mirror');
+          const score = (validity === 'valid' ? 1000 : 400) + (svcKey !== 'generic' ? 200 : 50);
+          mirrorEntries.push({ mUrl, svcDisplay, svcKey, score });
+        });
+        mirrorEntries.sort((a, b) => b.score - a.score);
+        const allValidUrls = mirrorEntries.map(x => x.mUrl);
+        mirrorEntries.forEach((entry, idx) => {
+          if (seenUrls.has(entry.mUrl)) return;
+          seenUrls.add(entry.mUrl);
+          const fLabel = muFileName || `MultiUp_File_${idx + 1}`;
+          found.push({
+            url: entry.mUrl,
+            sourceUrl: entry.mUrl,
+            originalUrl: entry.mUrl,
+            directUrl: entry.mUrl,
+            downloadUrl: entry.mUrl,
+            filename: fLabel,
+            name: fLabel,
+            size: muSizeBytes,
+            sizeFormatted: muSizeFormatted,
+            service: entry.svcDisplay,
+            alternateMirrors: idx === 0 ? allValidUrls.slice(1) : [],
+            isMultiUpMirror: true,
+            isPrimaryMultiUpMirror: idx === 0,
+            type: getFileType(fLabel)
+          });
+        });
+      } else {
+        // Pagina inicial de download do MultiUp (/download/<hash>/<filename>) -> envia a propria URL para o Nexus resolver os espelhos
+        const cleanMuUrl = window.location.href.split('#')[0];
+        if (!seenUrls.has(cleanMuUrl)) {
+          seenUrls.add(cleanMuUrl);
+          const fLabel = muFileName || decodeURIComponent(window.location.pathname.split('/').pop() || 'MultiUp_Mirror');
+          found.push({
+            url: cleanMuUrl,
+            sourceUrl: cleanMuUrl,
+            originalUrl: cleanMuUrl,
+            directUrl: cleanMuUrl,
+            downloadUrl: cleanMuUrl,
+            filename: fLabel,
+            name: fLabel,
+            size: muSizeBytes,
+            sizeFormatted: muSizeFormatted,
+            service: 'MultiUp',
+            type: getFileType(fLabel)
+          });
+        }
       }
     }
 
@@ -1399,24 +2305,42 @@
       }, 500);
     }
 
-    // 3. Links diretos na página
-    const links = document.querySelectorAll('a[href]');
+    // 3. Links diretos na página (ignora em paginas de arquivo unico de hosters ja detectados para nao indexar links HTML de menu/rodape)
+    const isSingleHosterLanding = (
+      (host.includes('send.now') || host.includes('send.cm') || host.includes('sendit.cloud')) && !url.includes('/s/')
+    ) || ((host.includes('rapidgator.') || host === 'rg.to') && !url.includes('/folder/')) || host.includes('multiup.io') || host.includes('multiup.org') || host.includes('datanodes') || host.includes('filekeeper') || host.includes('megaup.net') || (host.includes('1fichier.com') && !url.includes('/dir/')) || (host.includes('mediafire.com') && !url.includes('/folder/'));
+
+    const links = isSingleHosterLanding ? [] : document.querySelectorAll('a[href], [data-href], [data-url], [data-link]');
     links.forEach(a => {
-      const href = a.href;
+      const rawCandidate = a.href || (a.getAttribute && (a.getAttribute('data-href') || a.getAttribute('data-url') || a.getAttribute('data-link'))) || '';
+      let href = '';
+      if (rawCandidate) {
+        try { href = new URL(rawCandidate, window.location.href).href; } catch (eU) { href = ''; }
+      }
+      if (href) {
+        const unwrapped = unwrapEmbeddedHosterUrl(href);
+        if (unwrapped) href = unwrapped;
+      }
       if (!href || seenUrls.has(href)) return;
 
       const lower = href.toLowerCase();
       const isMedia = lower.match(/\.(mp4|mkv|avi|mov|zip|rar|7z|tar|gz|pdf|jpg|jpeg|png|webp|iso|exe|torrent|pkg)(?:[?#]|$)/i);
       const isPsnLink = lower.includes('dl.playstation.net');
       const isMagnet = lower.startsWith('magnet:?');
+      const isSupportedLink = isSupportedHosterLinkUrl(href);
 
-      if (isMedia || isPsnLink || isMagnet || (currentSettings.monitoringMode === 'universal' && href.includes('/download'))) {
+      if (isMedia || isPsnLink || isMagnet || isSupportedLink || (currentSettings.monitoringMode === 'universal' && href.includes('/download'))) {
+        const linkSvcKey = resolveServiceKeyFromItemOrUrl(null, href);
+        if (linkSvcKey !== 'generic' && getEffectiveRoutingStage(linkSvcKey) === 'disabled') return;
         seenUrls.add(href);
         let rawPathName = '';
         try {
           rawPathName = decodeURIComponent(href.split('/').pop().split('?')[0] || '');
         } catch (e) {
           rawPathName = (href.split('/').pop().split('?')[0] || '');
+        }
+        if ((lower.includes('rapidgator.') || lower.includes('rg.to/')) && /\.html?$/i.test(rawPathName)) {
+          rawPathName = rawPathName.replace(/\.html?$/i, '');
         }
 
         const isPsn = isPsnLink || lower.includes('.playstation.net') || /^[a-z]{2}\d{4}-[a-z]{4}\d{5}_\d{2}-.+\.pkg$/i.test(rawPathName);
@@ -1443,6 +2367,23 @@
             isHttpDirect: true,
             service: 'PlayStation',
             type: getFileType(pkgName)
+          });
+        } else if (isSupportedLink && linkSvcKey !== 'generic') {
+          const linkSvcName = getServiceDisplayNameByKey(linkSvcKey, href);
+          const linkBaseName = (rawPathName && rawPathName.includes('.')) ? rawPathName : ((a.innerText || '').trim() || rawPathName || `${linkSvcName}_Link`);
+          const cleanLinkName = linkBaseName.length > 120 ? linkBaseName.substring(0, 120) : linkBaseName;
+          found.push({
+            url: href,
+            sourceUrl: href,
+            directUrl: href,
+            downloadUrl: href,
+            originPageUrl: window.location.href,
+            originPageTitle: document.title || '',
+            selectorHint: buildElementSelectorHint(a),
+            filename: cleanLinkName,
+            name: cleanLinkName,
+            service: linkSvcName,
+            type: getFileType(cleanLinkName || href)
           });
         } else {
           const baseName = a.getAttribute('download') || rawPathName || a.innerText.trim() || 'arquivo';
@@ -1490,6 +2431,9 @@
         downloadProgressState.type = (detectedFiles[0] && detectedFiles[0].type) || (isGoogleDrivePage ? '.Arquivo' : '.Vídeo');
         initHudWidget();
         updateHudInitialStats();
+        if (isSupportedHoster && detectedFiles.length > 0 && !isGoogleDriveFolder && !isTeraBoxFolder) {
+          triggerAutoCaptureIfEnabled(detectedFiles);
+        }
       }
 
       // Re-verificação após 1.2s e 2.5s para páginas dinâmicas em React (TeraBox, MediaFire)
@@ -1575,6 +2519,9 @@
         updateHudInitialStats();
         if (downloadManagerOverlay) {
           updateDownloadManagerUI();
+        }
+        if (isSupportedHoster && detectedFiles.length > 0) {
+          triggerAutoCaptureIfEnabled(detectedFiles);
         }
       };
 
@@ -2190,6 +3137,59 @@
       }
     }
     return false;
+  }
+
+  if (window.location.hostname.includes('send.now') || window.location.hostname.includes('send.cm') || window.location.hostname.includes('sendit.cloud')) {
+    let sendQuotaReported = false;
+    const detectAndReportSendQuotaBlock = () => {
+      if (sendQuotaReported) return true;
+      const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+      const isQuotaBlocked = /bigger\s+than\s+what['’]?s\s+left/i.test(bodyText) ||
+        (/left\s+of\s+your\s+[\d.,]+\s*[KMGT]?B/i.test(bodyText) && /last\s+24\s+hours/i.test(bodyText));
+      if (!isQuotaBlocked) return false;
+
+      sendQuotaReported = true;
+      let extractedName = '';
+      let extractedBytes = 0;
+      const quotaM = bodyText.match(/([^\n]{4,190}?)\s+is\s+([\d.,]+)\s*(TB|GB|MB|KB)\s+and\s+you\s+have/i);
+      if (quotaM) {
+        extractedName = quotaM[1].replace(/\.\.\.$/, '').trim();
+        const num = parseFloat(quotaM[2].replace(',', '.'));
+        const unit = quotaM[3].toUpperCase();
+        const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+        if (!isNaN(num) && num > 0) extractedBytes = Math.round(num * mult);
+      }
+      if (!extractedName) {
+        const cleanT = (document.title || '').replace(/\s*[-|]\s*Send\.(?:now|cm).*$/i, '').replace(/^Download\s+/i, '').trim();
+        if (cleanT && !/^(send\.now|send\.cm|download|this file is bigger)/i.test(cleanT)) {
+          extractedName = cleanT;
+        }
+      }
+
+      try {
+        chrome.runtime.sendMessage({
+          action: 'REPORT_HANDOFF_QUOTA_BLOCK',
+          payload: {
+            url: window.location.href,
+            host: window.location.hostname,
+            filename: extractedName,
+            totalBytes: extractedBytes,
+            error: 'Send.now atingiu a cota gratuita de 10 GB nas últimas 24 horas neste IP. Ative Send no Torbox ou aguarde a liberação da cota.'
+          }
+        });
+      } catch (e) {}
+      return true;
+    };
+
+    if (!detectAndReportSendQuotaBlock()) {
+      let quotaChecks = 0;
+      const quotaPoll = setInterval(() => {
+        quotaChecks++;
+        if (detectAndReportSendQuotaBlock() || quotaChecks >= 16) {
+          clearInterval(quotaPoll);
+        }
+      }, 500);
+    }
   }
 
   if (window.location.hostname.includes('download.megaup.net')) {
@@ -3298,6 +4298,7 @@
             <div class="nexus-item-bottom-left">
               <span class="nexus-item-status-tag ${statusClass}">${statusLabel}</span>
               ${item.sizeFormatted ? `<span class="nexus-item-size">${escapeHtmlExt(item.sizeFormatted)}</span>` : ''}
+              ${item.isTorbox && sTagText.toLowerCase() !== 'torbox' ? `<span class="nexus-tag-service" style="background: rgba(139, 92, 246, 0.18); color: #a78bfa; border: 1px solid rgba(139, 92, 246, 0.4); font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 8.5px; white-space: nowrap;">Torbox</span>` : ''}
               <span class="nexus-tag-service" style="background: ${sTag.bg}; color: ${sTag.color}; border: 1px solid ${sTag.border}; font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 8.5px; white-space: nowrap;">${sTagText}</span>
               ${sTagText !== 'Web' ? `<span class="nexus-tag-origin" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 8.5px; white-space: nowrap;">Web</span>` : ''}
               <span class="nexus-tag-type" style="padding: 1px 6px; font-size: 8.5px; white-space: nowrap;">${typeTagText}</span>
@@ -3635,7 +4636,11 @@
       'monitoringMode',
       'telemetryEnabled',
       'hudEnabled',
-      'downloadFolder'
+      'hudState',
+      'downloadFolder',
+      'autoCaptureEnabled',
+      'serviceRoutingModes',
+      'nexusAdaptiveProfile'
     ], (res) => {
       let isExtensionOnly = false;
       let isUsingPortable = true;
@@ -3644,6 +4649,54 @@
       let isTelemetry = res.telemetryEnabled !== false;
       let isHudLarge = res.hudState === 'expanded';
       let downloadFolder = res.downloadFolder || 'Nexus Downloads';
+      let isAutoCapture = res.autoCaptureEnabled === true;
+      let routingModesState = { ...buildDefaultRoutingModes(), ...(res.serviceRoutingModes && typeof res.serviceRoutingModes === 'object' ? res.serviceRoutingModes : {}) };
+      const adaptiveProf = res.nexusAdaptiveProfile || null;
+      const adaptiveSitesCount = (adaptiveProf && Array.isArray(adaptiveProf.learnedOriginSites)) ? adaptiveProf.learnedOriginSites.length : 0;
+      const adaptiveHostersCount = (adaptiveProf && Array.isArray(adaptiveProf.learnedHosters)) ? adaptiveProf.learnedHosters.length : 0;
+
+      const builtInCheckUrls = (dom) => {
+        const k = resolveServiceKeyFromItemOrUrl(null, `https://${dom}/`);
+        return k && k !== 'generic' && !String(k).startsWith('learned:');
+      };
+      const dynamicLearnedServices = (adaptiveProf && Array.isArray(adaptiveProf.learnedHosters))
+        ? adaptiveProf.learnedHosters
+            .filter(h => h && h.domain && !builtInCheckUrls(h.domain))
+            .map(h => ({
+              key: `learned:${h.domain}`,
+              name: `${h.displayName || h.domain} [Aprendido]`,
+              domain: h.domain,
+              defaultMode: 'torbox_nexus'
+            }))
+        : [];
+      const fullRoutingList = [...ROUTING_SERVICES_LIST, ...dynamicLearnedServices];
+
+      const routingRowsHtml = fullRoutingList.map(svc => {
+        const activeStage = routingModesState[svc.key] || svc.defaultMode;
+        const btnStyle = (stage) => {
+          const isAct = activeStage === stage;
+          let bg = 'transparent';
+          let border = 'transparent';
+          let color = '#94a3b8';
+          if (isAct && stage === 'torbox_nexus') { bg = 'rgba(139,92,246,0.28)'; border = 'rgba(167,139,250,0.7)'; color = '#ede9fe'; }
+          if (isAct && stage === 'nexus_only') { bg = 'rgba(14,165,233,0.25)'; border = 'rgba(56,189,248,0.7)'; color = '#e0f2fe'; }
+          if (isAct && stage === 'disabled') { bg = 'rgba(239,68,68,0.22)'; border = 'rgba(248,113,113,0.65)'; color = '#fecaca'; }
+          return `background:${bg}; border:1px solid ${border}; color:${color}; font-size:0.71rem; font-weight:700; padding:5px 9px; border-radius:6px; cursor:pointer; white-space:nowrap; transition:all 0.15s;`;
+        };
+        return `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; background:rgba(15,23,42,0.52); border:1px solid rgba(255,255,255,0.07); border-radius:8px;">
+            <div style="display:flex; flex-direction:column; min-width:120px;">
+              <span style="font-size:0.8rem; font-weight:700; color:#f1f5f9;">${svc.name}</span>
+              <span style="font-size:0.67rem; color:#94a3b8;">${svc.domain}</span>
+            </div>
+            <div class="nexus-inpage-tristage" data-service="${svc.key}" style="display:inline-flex; gap:3px; padding:3px; background:rgba(6,10,20,0.75); border:1px solid rgba(255,255,255,0.1); border-radius:8px;">
+              <button type="button" class="nexus-tristage-btn" data-service="${svc.key}" data-stage="torbox_nexus" style="${btnStyle('torbox_nexus')}" title="Baixa pelo Torbox e depois o Nexus Downloader faz o download">Torbox + Nexus</button>
+              <button type="button" class="nexus-tristage-btn" data-service="${svc.key}" data-stage="nexus_only" style="${btnStyle('nexus_only')}" title="Baixa somente pelo Nexus Downloader">Somente Nexus</button>
+              <button type="button" class="nexus-tristage-btn" data-service="${svc.key}" data-stage="disabled" style="${btnStyle('disabled')}" title="Não captura arquivos desse site">Não Capturar</button>
+            </div>
+          </div>
+        `;
+      }).join('');
 
       chrome.runtime.sendMessage({ action: 'CHECK_BRIDGE_STATUS' }, (bridgeRes) => {
         inpageOptionsBackdrop.innerHTML = `
@@ -3751,6 +4804,38 @@
                 </div>
               </div>
 
+              <!-- CARD 4.5: CAPTURA E DOWNLOAD AUTOMATICO + ROTEAMENTO 3 ESTAGIOS -->
+              <div class="nexus-inpage-card">
+                <div class="nexus-inpage-card-header">
+                  <div>
+                    <div class="nexus-inpage-card-title" style="display:flex; align-items:center; gap:8px;">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                      Captura e Download Automático (Somente com Nexus PC Aberto)
+                    </div>
+                    <div class="nexus-inpage-card-desc">Envia links suportados (incluindo DataNodes) automaticamente ao Nexus e inicia o download quando o app desktop estiver aberto. Se estiver fechado, nada é capturado.</div>
+                  </div>
+                  <label class="nexus-green-toggle">
+                    <input type="checkbox" id="nexus-inpage-chk-autocapture" ${isAutoCapture ? 'checked' : ''}>
+                    <span class="nexus-green-slider"></span>
+                  </label>
+                </div>
+                <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.08);">
+                  <div style="font-size:0.78rem; font-weight:700; color:#e2e8f0; margin-bottom:6px;">Roteamento por Site / Serviço (Escolha única de 3 estágios)</div>
+                  <div style="font-size:0.71rem; color:#94a3b8; margin-bottom:8px; line-height:1.45;">
+                    <strong style="color:#c4b5fd;">1. Torbox + Nexus:</strong> baixa pelo Torbox e depois o Nexus faz o download &nbsp;|&nbsp;
+                    <strong style="color:#7dd3fc;">2. Somente Nexus:</strong> baixa direto pelo Nexus &nbsp;|&nbsp;
+                    <strong style="color:#fca5a5;">3. Não Capturar:</strong> ignora o site
+                  </div>
+                  <div id="nexus-inpage-routing-list" style="display:flex; flex-direction:column; gap:6px; max-height:260px; overflow-y:auto; padding-right:4px;">
+                    ${routingRowsHtml}
+                  </div>
+                  <div style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); font-size:0.72rem; color:#bae6fd; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <span>Aprendizado Adaptativo Sincronizado</span>
+                    <strong>${adaptiveSitesCount} sites | ${adaptiveHostersCount} hosters mapeados</strong>
+                  </div>
+                </div>
+              </div>
+
               <!-- CARD 5: HUD FLUTUANTE (TOGGLE VERDE) -->
               <div class="nexus-inpage-card">
                 <div class="nexus-inpage-card-header">
@@ -3820,12 +4905,12 @@
           }
         });
 
-        setupInpageOptionsEvents(inpageOptionsBackdrop, isExtensionOnly, currentMode, torboxKey, downloadFolder);
+        setupInpageOptionsEvents(inpageOptionsBackdrop, isExtensionOnly, currentMode, torboxKey, downloadFolder, routingModesState);
       });
     });
   }
 
-  function setupInpageOptionsEvents(backdrop, initialIsExtensionOnly, initialMode, initialTorboxKey, initialDownloadFolder) {
+  function setupInpageOptionsEvents(backdrop, initialIsExtensionOnly, initialMode, initialTorboxKey, initialDownloadFolder, initialRoutingModes) {
     let isUsingPort = true;
     let selectedMode = initialMode;
     let currentTorboxKey = initialTorboxKey;
@@ -3974,6 +5059,37 @@
       });
     }
 
+    const chkAutoCaptureInpage = backdrop.querySelector('#nexus-inpage-chk-autocapture');
+    const inpageRoutingList = backdrop.querySelector('#nexus-inpage-routing-list');
+    const selectedRoutingModes = { ...buildDefaultRoutingModes(), ...(initialRoutingModes || {}) };
+
+    if (inpageRoutingList) {
+      inpageRoutingList.addEventListener('click', (e) => {
+        const btn = e.target.closest('.nexus-tristage-btn');
+        if (!btn) return;
+        const svcKey = btn.getAttribute('data-service');
+        const stage = btn.getAttribute('data-stage');
+        if (!svcKey || !stage) return;
+        selectedRoutingModes[svcKey] = stage;
+        const group = btn.closest('.nexus-inpage-tristage');
+        if (group) {
+          group.querySelectorAll('.nexus-tristage-btn').forEach(b => {
+            const bStage = b.getAttribute('data-stage');
+            const isAct = bStage === stage;
+            b.style.background = isAct
+              ? (bStage === 'torbox_nexus' ? 'rgba(139,92,246,0.28)' : (bStage === 'nexus_only' ? 'rgba(14,165,233,0.25)' : 'rgba(239,68,68,0.22)'))
+              : 'transparent';
+            b.style.borderColor = isAct
+              ? (bStage === 'torbox_nexus' ? 'rgba(167,139,250,0.7)' : (bStage === 'nexus_only' ? 'rgba(56,189,248,0.7)' : 'rgba(248,113,113,0.65)'))
+              : 'transparent';
+            b.style.color = isAct
+              ? (bStage === 'torbox_nexus' ? '#ede9fe' : (bStage === 'nexus_only' ? '#e0f2fe' : '#fecaca'))
+              : '#94a3b8';
+          });
+        }
+      });
+    }
+
     if (btnSave) {
       btnSave.addEventListener('click', () => {
         const isHudExpanded = chkHud ? chkHud.checked : false;
@@ -3983,7 +5099,9 @@
           monitoringMode: selectedMode,
           telemetryEnabled: chkTelemetry ? chkTelemetry.checked : true,
           hudState: isHudExpanded ? 'expanded' : 'compact',
-          hudEnabled: true
+          hudEnabled: true,
+          autoCaptureEnabled: chkAutoCaptureInpage ? chkAutoCaptureInpage.checked : false,
+          serviceRoutingModes: selectedRoutingModes
         };
 
         if (!isUsingPort) {
@@ -3999,6 +5117,7 @@
 
         chrome.storage.local.set(newSettings, () => {
           chrome.runtime.sendMessage({ action: 'SYNC_BRIDGE_STATE' });
+          chrome.runtime.sendMessage({ action: 'SYNC_TORBOX_SERVICES_TO_DESKTOP', serviceRoutingModes: selectedRoutingModes });
           if (feedback) feedback.style.display = 'inline-flex';
           btnSave.disabled = true;
           setTimeout(() => {

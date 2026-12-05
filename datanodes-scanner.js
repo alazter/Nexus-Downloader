@@ -52,7 +52,14 @@ async function scanDataNodesLink(urlStr) {
     redirect: 'manual'
   });
 
-  const cookie = res1.headers.get('set-cookie') ? res1.headers.get('set-cookie').split(';')[0] : (code ? `file_code=${code}` : '');
+  const rawSetCookies = typeof res1.headers.getSetCookie === 'function'
+    ? res1.headers.getSetCookie()
+    : (res1.headers.get('set-cookie') ? [res1.headers.get('set-cookie')] : []);
+  const cookieList = rawSetCookies.map(c => c.split(';')[0].trim()).filter(Boolean);
+  if (code && !cookieList.some(c => c.startsWith('file_code='))) {
+    cookieList.push(`file_code=${code}`);
+  }
+  const cookie = cookieList.join('; ');
   const downloadPageUrl = res1.headers.get('location') || 'https://datanodes.to/download';
 
   const pageRes = await fetch(downloadPageUrl, {

@@ -3,6 +3,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const statusBadge = document.getElementById('status-badge');
   const statusText = document.getElementById('status-text');
   const chkRestoreHud = document.getElementById('chk-restore-hud');
+  const chkAutoCapture = document.getElementById('chk-auto-capture');
   const btnEnginePortable = document.getElementById('btn-engine-portable');
   const btnEngineExtension = document.getElementById('btn-engine-extension');
   const chipsContainer = document.getElementById('monitoring-chips');
@@ -40,10 +41,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 2. Carregar configurações de motor, monitoramento e HUD
+  // 2. Carregar configurações de motor, monitoramento, captura automática e HUD
   chrome.storage.local.get([
     'monitoringMode',
-    'hudState'
+    'hudState',
+    'autoCaptureEnabled'
   ], (res) => {
     updateEngineUI();
     chrome.storage.local.set({
@@ -55,7 +57,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateActiveChip(activeMode);
 
     chkRestoreHud.checked = res.hudState === 'expanded';
+    if (chkAutoCapture) {
+      chkAutoCapture.checked = res.autoCaptureEnabled === true;
+    }
   });
+
+  if (chkAutoCapture) {
+    chkAutoCapture.addEventListener('change', () => {
+      chrome.storage.local.set({ autoCaptureEnabled: chkAutoCapture.checked });
+    });
+  }
 
   // Motor fixado exclusivamente no Nexus Portable PC
   if (btnEnginePortable) {

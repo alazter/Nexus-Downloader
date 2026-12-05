@@ -18,9 +18,10 @@ function isTorboxUrl(urlStr) {
   if (/^[a-f0-9]{40}$/.test(cleanHash) || /^[a-z2-7]{32}$/.test(cleanHash)) return true;
 
   const hosterDomains = [
-    'rapidgator', '1fichier', 'mega.nz', 'mega.co.nz', 'turbobit', 'ddownload',
+    'rapidgator', 'rg.to', '1fichier', 'mega.nz', 'mega.co.nz', 'turbobit', 'ddownload',
     'katfile', 'nitroflare', 'filefactory', 'uptobox', 'drop.download', 'filestore',
-    'clicknupload', 'hexupload', 'filedot', 'rosefile', 'fikper', 'send.cm'
+    'clicknupload', 'hexupload', 'filedot', 'rosefile', 'fikper', 'send.cm', 'send.now', 'sendit.cloud',
+    'datanodes.to', 'filekeeper.net'
   ];
 
   return hosterDomains.some(d => lower.includes(d));
@@ -121,12 +122,54 @@ function extractCleanShowName(title) {
 }
 
 /**
- * Helper HTTP/HTTPS para chamadas à API v1 do Torbox
+ * Verifica de forma rigorosa se um item (Torrent ou WebDL) ja esta REALMENTE pronto/cached no Torbox.
+ * NUNCA considera pronto apenas por progress=100% ou "uploading", pois o Torbox ainda finaliza o arquivo
+ * no armazenamento antes de liberar o link CDN (evita HTTP 500 prematuro).
  */
-function callTorboxApi(endpoint, method = 'GET', apiKey = '', payload = null) {
+function isTorboxItemReady(item) {
+  if (!item || typeof item !== 'object') return false;
+  const stateLower = String(item.download_state || '').toLowerCase().trim();
+
+  if (stateLower.includes('error') || stateLower.includes('failed') || stateLower.includes('cancelled') || stateLower === 'expired') {
+    return false;
+  }
+
+  // Estados explicitamente ainda em andamento / finalizacao no servidor do Torbox
+  const isStillFinalizing =
+    stateLower.includes('downloading') ||
+    stateLower.includes('queued') ||
+    stateLower.includes('meta') ||
+    stateLower.includes('checking') ||
+    stateLower.includes('processing') ||
+    stateLower.includes('uploading') ||
+    stateLower.includes('caching') ||
+    stateLower.includes('waiting');
+
+  if (item.cached === true && item.download_present !== false) return true;
+  if (item.download_finished === true && item.download_present === true) return true;
+  if (item.download_finished === true && !isStillFinalizing && item.download_present !== false) return true;
+
+  if (item.download_present === true && !isStillFinalizing && (
+    stateLower.includes('cached') ||
+    stateLower.includes('completed') ||
+    stateLower.includes('download ready') ||
+    stateLower === 'ready' ||
+    stateLower.includes('seeding')
+  )) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Helper HTTP/HTTPS para chamadas à API v1 do Torbox (com timeout de seguranca para nunca travar o polling)
+ */
+function callTorboxApi(endpoint, method = 'GET', apiKey = '', payload = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const fullUrl = `https://api.torbox.app/v1/api${endpoint}`;
     const parsed = new URL(fullUrl);
+    let settled = false;
 
     const headers = {
       'User-Agent': 'NexusDownloader/1.0',
@@ -156,6 +199,8 @@ function callTorboxApi(endpoint, method = 'GET', apiKey = '', payload = null) {
       let body = '';
       res.on('data', chunk => body += chunk);
       res.on('end', () => {
+        if (settled) return;
+        settled = true;
         try {
           const json = JSON.parse(body);
           resolve({ statusCode: res.statusCode, data: json });
@@ -165,7 +210,18 @@ function callTorboxApi(endpoint, method = 'GET', apiKey = '', payload = null) {
       });
     });
 
-    req.on('error', err => reject(err));
+    req.setTimeout(timeoutMs, () => {
+      if (settled) return;
+      settled = true;
+      try { req.destroy(); } catch (e) {}
+      reject(new Error(`Timeout (${Math.round(timeoutMs / 1000)}s) na API do Torbox`));
+    });
+
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     if (postData) req.write(postData);
     req.end();
   });
@@ -200,7 +256,11 @@ async function testTorboxApiKey(apiKey) {
 
 function sanitizePathSegment(str) {
   if (!str || typeof str !== 'string') return 'Download';
-  let cleaned = str.replace(/[\r\n\t]/g, ' ').replace(/[\\/:*?"<>|]/g, '_').trim();
+  let decoded = str;
+  if (/%[0-9A-Fa-f]{2}/.test(decoded)) {
+    try { decoded = decodeURIComponent(decoded); } catch (e) {}
+  }
+  let cleaned = decoded.replace(/[\r\n\t]/g, ' ').replace(/[\\/:*?"<>|]/g, '_').trim();
   cleaned = cleaned.replace(/\s+/g, ' ');
   return cleaned || 'Download';
 }
@@ -231,6 +291,7 @@ async function getTorboxActiveCloudJobsCount(apiKey) {
     const webdlRes = await callTorboxApi('/webdl/mylist?bypass_cache=true', 'GET', apiKey);
     if (webdlRes && webdlRes.data && Array.isArray(webdlRes.data.data)) {
       webdlRes.data.data.forEach(w => {
+        if (isTorboxItemReady(w)) return;
         const stateLower = (w.download_state || '').toLowerCase();
         if (w.active === true || stateLower === 'downloading') activeJobs++;
       });
@@ -241,6 +302,7 @@ async function getTorboxActiveCloudJobsCount(apiKey) {
     const torrentRes = await callTorboxApi('/torrents/mylist?bypass_cache=true', 'GET', apiKey);
     if (torrentRes && torrentRes.data && Array.isArray(torrentRes.data.data)) {
       torrentRes.data.data.forEach(t => {
+        if (isTorboxItemReady(t)) return;
         const stateLower = (t.download_state || '').toLowerCase();
         if (t.active === true || stateLower === 'downloading') activeJobs++;
       });
@@ -324,10 +386,9 @@ async function scanTorboxLink(urlStr, apiKey, onStatusUpdate = null) {
     const rawFolderName = (dnName && dnName.length > 2) ? dnName : (currentTorrent.name || torrentData.name || 'Torrent_Download');
     const folderDisplayName = sanitizePathSegment(rawFolderName);
 
-    const stateLower = (currentTorrent.download_state || '').toLowerCase();
     const rawProg = currentTorrent.progress !== undefined ? currentTorrent.progress : 0;
     const percent = Math.min(100, Math.round(rawProg <= 1 ? rawProg * 100 : rawProg));
-    const isFinished = !!currentTorrent.download_finished || stateLower === 'completed' || stateLower === 'seeding' || stateLower === 'cached' || percent >= 100;
+    const isFinished = isTorboxItemReady(currentTorrent);
     const isCloudProcessing = !isFinished;
     const cloudStatus = isFinished ? 'Concluído' : `Aguardando Torbox (${percent}%)`;
     const cloudMessage = isFinished ? null : `Aguardando download nos servidores do Torbox (${percent}%)...`;
@@ -421,9 +482,12 @@ async function scanTorboxLink(urlStr, apiKey, onStatusUpdate = null) {
       });
 
       if (!existing) {
+        const rgHashMatch = targetClean.match(/(?:rapidgator\.[a-z]+|rg\.to)\/file\/([a-z0-9]{16,40})/i);
+        const rgFileHash = rgHashMatch ? rgHashMatch[1].toLowerCase() : null;
         existing = myWebdls.find(w => {
           if (!w.original_url || w.download_state === 'expired' || w.download_state === 'failed' || w.inactive) return false;
           const wOrig = w.original_url.trim().toLowerCase();
+          if (rgFileHash && wOrig.includes(rgFileHash)) return true;
           return wOrig === targetClean || wOrig.includes(targetClean) || targetClean.includes(wOrig);
         });
       }
@@ -451,8 +515,20 @@ async function scanTorboxLink(urlStr, apiKey, onStatusUpdate = null) {
         } catch (e) {}
 
         if (!targetWebdl) {
+          const errCode = String((createRes.data && createRes.data.error) || '').toUpperCase();
           const detail = (createRes.data && createRes.data.detail) ? createRes.data.detail : 'Falha ao desproteger link no Torbox';
-          throw new Error(detail);
+          const tbErr = new Error(detail);
+          if (createRes.statusCode === 429 || errCode.includes('DOWNLOAD_LIMIT') || /limit\s+for\s+|24\s*hours|daily\s+limit/i.test(detail)) {
+            tbErr.isTorboxDailyLimit = true;
+            tbErr.message = `Limite diário do Torbox atingido: ${detail}`;
+          } else if (errCode.includes('ACTIVE_LIMIT') || /active\s+(?:download|limit)|too\s+many\s+active|plan\s+limit/i.test(detail)) {
+            tbErr.isTorboxActiveSlotLimit = true;
+            tbErr.message = `Sem vaga simultânea no Torbox no momento: ${detail}`;
+          } else if (errCode.includes('DISABLED') || errCode.includes('OFFLINE') || /temporarily\s+disabled|hoster\s+is\s+(?:offline|disabled|down)/i.test(detail)) {
+            tbErr.isTorboxHosterOffline = true;
+            tbErr.message = `Hoster temporariamente desativado no Torbox (verifique https://torbox.app/hosters): ${detail}`;
+          }
+          throw tbErr;
         }
       } else {
         const webData = createRes.data.data || {};
@@ -461,23 +537,40 @@ async function scanTorboxLink(urlStr, apiKey, onStatusUpdate = null) {
     }
 
     const webdlId = targetWebdl.id || targetWebdl.webdownload_id;
+    const lowerCleanUrl = cleanUrlStr.toLowerCase();
+    const isLikelyMultiFileFolder =
+      lowerCleanUrl.includes('mega.nz/folder') ||
+      lowerCleanUrl.includes('mega.co.nz/folder') ||
+      lowerCleanUrl.includes('mega.io/folder') ||
+      lowerCleanUrl.includes('pixeldrain.com/l/') ||
+      lowerCleanUrl.includes('1fichier.com/dir/') ||
+      lowerCleanUrl.includes('gofile.io/d/') ||
+      lowerCleanUrl.includes('bunkr');
 
-    // Aguarda até 5 segundos caso a lista de arquivos da pasta/álbum do MEGA/Hoster esteja sendo indexada no Torbox
-    if (webdlId && (!targetWebdl.files || !Array.isArray(targetWebdl.files) || targetWebdl.files.length <= 1)) {
-      console.log('[Torbox Scanner] Aguardando indexação da matriz de arquivos da pasta/álbum no Torbox...');
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await new Promise(r => setTimeout(r, 1000));
-        try {
-          const listRes = await callTorboxApi('/webdl/mylist?bypass_cache=true', 'GET', apiKey);
-          const myWebdls = (listRes.data && listRes.data.data) ? listRes.data.data : [];
-          const found = myWebdls.find(w => w.id === webdlId || w.webdownload_id === webdlId);
-          if (found) {
-            targetWebdl = found;
-            if (found.files && Array.isArray(found.files) && found.files.length > 1) {
-              console.log(`[Torbox Scanner] Matriz de ${found.files.length} arquivos descompactados da pasta obtida com sucesso!`);
-              break;
+    // Para pastas/albuns multi-arquivo, aguarda indexacao da matriz de arquivos;
+    // para hosters de arquivo unico (send.now, datanodes, 1fichier, rapidgator, filekeeper), faz no maximo 1 consulta rapida por ID (~200ms) sem bloquear 5s!
+    if (webdlId && (!targetWebdl.files || !Array.isArray(targetWebdl.files) || targetWebdl.files.length === 0)) {
+      if (isLikelyMultiFileFolder) {
+        console.log('[Torbox Scanner] Aguardando indexação da matriz de arquivos da pasta/álbum no Torbox...');
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await new Promise(r => setTimeout(r, 1000));
+          try {
+            const singleRes = await callTorboxApi(`/webdl/mylist?id=${encodeURIComponent(webdlId)}&bypass_cache=true`, 'GET', apiKey, null, 8000);
+            const found = (singleRes && singleRes.data && singleRes.data.data && !Array.isArray(singleRes.data.data)) ? singleRes.data.data : null;
+            if (found) {
+              targetWebdl = found;
+              if (found.files && Array.isArray(found.files) && found.files.length > 1) {
+                console.log(`[Torbox Scanner] Matriz de ${found.files.length} arquivos descompactados da pasta obtida com sucesso!`);
+                break;
+              }
             }
-          }
+          } catch (e) {}
+        }
+      } else if (!targetWebdl.name) {
+        try {
+          const singleRes = await callTorboxApi(`/webdl/mylist?id=${encodeURIComponent(webdlId)}&bypass_cache=true`, 'GET', apiKey, null, 5000);
+          const found = (singleRes && singleRes.data && singleRes.data.data && !Array.isArray(singleRes.data.data)) ? singleRes.data.data : null;
+          if (found) targetWebdl = found;
         } catch (e) {}
       }
     }
@@ -491,23 +584,45 @@ async function scanTorboxLink(urlStr, apiKey, onStatusUpdate = null) {
  */
 function buildWebdlResultList(webdlItem, apiKey, originalLink = '') {
   const webdlId = webdlItem.id || webdlItem.webdownload_id;
-  const folderDisplayName = sanitizePathSegment(webdlItem.name || 'Hoster_Download');
+  const rawWebdlName = sanitizePathSegment(webdlItem.name || 'Hoster_Download');
+  // Se for arquivo dividido em partes (.zip.001, .part1.rar, .r00), usa o nome base comum como pasta para manter todas as partes juntas
+  let folderDisplayName = rawWebdlName;
+  const splitVolMatch = rawWebdlName.match(/^(.+?)(?:\.(?:zip|7z|rar|tar|gz|bz2|xz|iso|bin|nsp|xci))?\.\d{3,4}$/i) ||
+                        rawWebdlName.match(/^(.+?)\.part\d+\.(?:rar|zip|7z|exe)$/i) ||
+                        rawWebdlName.match(/^(.+?)\.[rz]\d{2,3}$/i);
+  if (splitVolMatch && splitVolMatch[1] && splitVolMatch[1].trim().length >= 3) {
+    folderDisplayName = sanitizePathSegment(splitVolMatch[1].replace(/\.(?:zip|7z|rar|tar|gz|bz2|xz)$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim());
+  }
   const resultList = [];
 
-  const stateLower = (webdlItem.download_state || '').toLowerCase();
   const rawProg = webdlItem.progress !== undefined ? webdlItem.progress : 0;
   const percent = Math.min(100, Math.round(rawProg <= 1 ? rawProg * 100 : rawProg));
-  const isFinished = !!webdlItem.download_finished || stateLower === 'completed' || stateLower === 'seeding' || stateLower === 'cached' || percent >= 100;
+  const isFinished = isTorboxItemReady(webdlItem);
   const isCloudProcessing = !isFinished;
   const cloudStatus = isFinished ? 'Concluído' : `Aguardando Torbox (${percent}%)`;
   const cloudMessage = isFinished ? null : `Aguardando download nos servidores do Torbox (${percent}%)...`;
 
   // Se a WebDL do Torbox possui múltiplos arquivos descompactados (ex: pasta/álbum Pixeldrain com vídeos .mp4)
   if (webdlItem.files && Array.isArray(webdlItem.files) && webdlItem.files.length > 0) {
+    const rawNameStr = String(webdlItem.name || '');
+    const rawHasPercentEncoding = /%[0-9a-f]{2}/i.test(rawNameStr);
+    const rawPercentStrippedAlphaNum = rawNameStr.replace(/%/g, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+
     webdlItem.files.forEach((f, idx) => {
       let rawName = f.short_name || f.name || `Arquivo_${idx + 1}`;
       let pureFileName = rawName.includes('/') ? rawName.split('/').pop() : rawName;
       pureFileName = sanitizePathSegment(pureFileName);
+
+      // Corrige bug conhecido do Torbox em WebDLs de arquivo unico onde f.short_name remove o caractere '%'
+      // de nomes percent-encoded (ex: "Star%20Fox%20%5B..." vira "Star20Fox205B..."), enquanto webdlItem.name preserva o encoding valido
+      if (webdlItem.files.length === 1 && rawWebdlName && rawWebdlName !== 'Hoster_Download') {
+        const shortAlphaNum = String(f.short_name || f.name || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+        const looksPercentStripped = rawHasPercentEncoding || (rawPercentStrippedAlphaNum && shortAlphaNum && shortAlphaNum === rawPercentStrippedAlphaNum && rawWebdlName !== pureFileName);
+        if (looksPercentStripped && /\.[a-z0-9]{2,5}$/i.test(rawWebdlName)) {
+          pureFileName = rawWebdlName;
+        }
+      }
+
       const fSize = f.size || 0;
       const relPath = `${folderDisplayName}/${pureFileName}`;
       const fFileId = (f.id !== undefined ? f.id : idx);
@@ -543,7 +658,7 @@ function buildWebdlResultList(webdlItem, apiKey, originalLink = '') {
   }
 
   // Se for arquivo único ou se o Torbox empacotou como .zip único
-  let fileName = folderDisplayName;
+  let fileName = rawWebdlName;
   if (!/\.[a-zA-Z0-9]{2,4}$/.test(fileName)) {
     fileName = fileName + '.zip';
   }
@@ -582,7 +697,7 @@ function buildWebdlResultList(webdlItem, apiKey, originalLink = '') {
 /**
  * Resolve o link direto de download do Torbox (solicita temporário via API)
  */
-async function resolveTorboxDirectUrl(fileId, apiKey, torboxType = 'torrent', torboxId = 0, torboxFileId = 0, onStatusUpdate = null, isZipDownload = false) {
+async function resolveTorboxDirectUrl(fileId, apiKey, torboxType = 'torrent', torboxId = 0, torboxFileId = 0, onStatusUpdate = null, isZipDownload = false, abortSignal = null) {
   console.log(`[Torbox Resolver] Resolvendo URL para ${torboxType} (ID: ${torboxId}, FileID: ${torboxFileId}, Zip: ${isZipDownload})...`);
 
   if (!apiKey) {
@@ -590,107 +705,251 @@ async function resolveTorboxDirectUrl(fileId, apiKey, torboxType = 'torrent', to
   }
 
   let currentFileId = torboxFileId;
+  let effectiveIsZip = !!(isZipDownload || String(fileId).endsWith('_zip'));
 
-  const requestDirect = async (targetFileId) => {
-    let fid = (targetFileId !== undefined && targetFileId !== null) ? targetFileId : 0;
-    let endpoint = '';
+  const buildRequestDlEndpoint = (targetFileId, forceUseFileId = false) => {
+    const fid = (targetFileId !== undefined && targetFileId !== null) ? targetFileId : 0;
     if (torboxType === 'torrent') {
-      endpoint = `/torrents/requestdl?token=${encodeURIComponent(apiKey)}&torrent_id=${torboxId}&file_id=${fid}&redirect=false`;
-    } else if (isZipDownload || String(fileId).endsWith('_zip')) {
-      endpoint = `/webdl/requestdl?token=${encodeURIComponent(apiKey)}&web_id=${torboxId}&zip=true&redirect=false`;
+      return `/torrents/requestdl?token=${encodeURIComponent(apiKey)}&torrent_id=${torboxId}&file_id=${fid}&redirect=false`;
+    } else if (!forceUseFileId && effectiveIsZip) {
+      return `/webdl/requestdl?token=${encodeURIComponent(apiKey)}&web_id=${torboxId}&zip=true&redirect=false`;
     } else {
-      endpoint = `/webdl/requestdl?token=${encodeURIComponent(apiKey)}&web_id=${torboxId}&file_id=${fid}&redirect=false`;
+      return `/webdl/requestdl?token=${encodeURIComponent(apiKey)}&web_id=${torboxId}&file_id=${fid}&redirect=false`;
     }
+  };
 
-    // Tenta obter a URL direta do CDN com até 5 retentativas
-    for (let tryCount = 0; tryCount < 5; tryCount++) {
-      try {
-        const res = await callTorboxApi(endpoint, 'GET', apiKey);
-        if (res.statusCode === 200 && res.data) {
-          let dUrl = null;
-          if (typeof res.data.data === 'string' && res.data.data.startsWith('http')) {
-            dUrl = res.data.data;
-          } else if (res.data.data && typeof res.data.data === 'object' && typeof res.data.data.url === 'string' && res.data.data.url.startsWith('http')) {
-            dUrl = res.data.data.url;
-          } else if (typeof res.data.url === 'string' && res.data.url.startsWith('http')) {
-            dUrl = res.data.url;
-          } else if (typeof res.data.detail === 'string' && res.data.detail.startsWith('http')) {
-            dUrl = res.data.detail;
-          }
-          if (dUrl) return dUrl;
-        }
-      } catch (e) {
-        console.warn(`[Torbox Resolver] Tentativa ${tryCount + 1}/5 de obter CDN URL falhou:`, e.message);
-      }
-      if (tryCount < 4) await new Promise(r => setTimeout(r, 1200));
-    }
+  const extractDirectUrlFromResponse = (res) => {
+    if (!res || res.statusCode !== 200 || !res.data) return null;
+    if (res.data.success === false) return null;
+    const isValidCdnUrl = (u) => typeof u === 'string' && u.startsWith('http') && !u.includes('/requestdl?');
+    if (isValidCdnUrl(res.data.data)) return res.data.data;
+    if (res.data.data && typeof res.data.data === 'object' && isValidCdnUrl(res.data.data.url)) return res.data.data.url;
+    if (isValidCdnUrl(res.data.url)) return res.data.url;
+    if (isValidCdnUrl(res.data.detail)) return res.data.detail;
     return null;
   };
 
-  // Monitora o progresso na nuvem do Torbox até que o download no servidor seja concluído (ou até timeout de 20 minutos)
-  const listEndpoint = torboxType === 'torrent' ? '/torrents/mylist?bypass_cache=true' : '/webdl/mylist?bypass_cache=true';
-  const maxPollingAttempts = 480; // 480 * 2.5s = 1200s (20 minutos)
-
-  for (let attempt = 0; attempt < maxPollingAttempts; attempt++) {
-    let isCloudReady = false;
-    let percent = 0;
-    let stateStr = '';
+  const requestDirectOnceDetailed = async (targetFileId) => {
+    const tryEndpoint = async (endpoint) => {
+      const res = await callTorboxApi(endpoint, 'GET', apiKey, null, 12000);
+      const url = extractDirectUrlFromResponse(res);
+      if (url) return { url, notReady: false, errorMsg: '' };
+      const errCode = String((res && res.data && (res.data.error || res.data.detail)) || '').toLowerCase();
+      const notReady = (res && res.statusCode >= 500) ||
+        errCode.includes('not_ready') ||
+        errCode.includes('not ready') ||
+        errCode.includes('still') ||
+        errCode.includes('downloading') ||
+        errCode.includes('processing') ||
+        errCode.includes('queued');
+      return { url: null, notReady, errorMsg: errCode };
+    };
 
     try {
-      const listRes = await callTorboxApi(listEndpoint, 'GET', apiKey);
-      const items = (listRes.data && listRes.data.data) ? listRes.data.data : [];
-      const item = items.find(i => (String(i.id) === String(torboxId) || String(i.torrent_id) === String(torboxId) || String(i.webdownload_id) === String(torboxId)));
+      const primary = await tryEndpoint(buildRequestDlEndpoint(targetFileId, false));
+      if (primary.url) return primary;
+      // Para WebDLs criadas antes da indexacao de files[] (id *_zip), tenta tambem file_id=0 direto
+      if (torboxType !== 'torrent' && effectiveIsZip) {
+        const alt = await tryEndpoint(buildRequestDlEndpoint(targetFileId, true));
+        if (alt.url) return alt;
+      }
+      return primary;
+    } catch (e) {
+      return { url: null, notReady: true, errorMsg: e.message || '' };
+    }
+  };
+
+  const requestDirectOnce = async (targetFileId) => {
+    const r = await requestDirectOnceDetailed(targetFileId);
+    return r.url;
+  };
+
+  const fetchSingleItemStatus = async () => {
+    const singleEndpoint = torboxType === 'torrent'
+      ? `/torrents/mylist?id=${encodeURIComponent(torboxId)}&bypass_cache=true`
+      : `/webdl/mylist?id=${encodeURIComponent(torboxId)}&bypass_cache=true`;
+    try {
+      const singleRes = await callTorboxApi(singleEndpoint, 'GET', apiKey, null, 12000);
+      const rawData = singleRes && singleRes.data ? singleRes.data.data : null;
+      if (rawData && !Array.isArray(rawData) && typeof rawData === 'object') {
+        return rawData;
+      }
+      if (Array.isArray(rawData)) {
+        const found = rawData.find(i => (String(i.id) === String(torboxId) || String(i.torrent_id) === String(torboxId) || String(i.webdownload_id) === String(torboxId)));
+        if (found) return found;
+      }
+    } catch (eSingle) {
+      console.warn(`[Torbox Resolver] Consulta direta por ID ${torboxId} falhou (${eSingle.message}), usando mylist completo...`);
+    }
+
+    const listEndpoint = torboxType === 'torrent' ? '/torrents/mylist?bypass_cache=true' : '/webdl/mylist?bypass_cache=true';
+    const listRes = await callTorboxApi(listEndpoint, 'GET', apiKey, null, 15000);
+    const items = (listRes && listRes.data && Array.isArray(listRes.data.data)) ? listRes.data.data : [];
+    return items.find(i => (String(i.id) === String(torboxId) || String(i.torrent_id) === String(torboxId) || String(i.webdownload_id) === String(torboxId))) || null;
+  };
+
+  const extractCleanTorboxItemName = (item) => {
+    if (!item || typeof item !== 'object') return null;
+    const rawNameStr = String(item.name || '').trim();
+    const cleanedMain = rawNameStr ? sanitizePathSegment(rawNameStr) : '';
+    const isGenericMain = !cleanedMain || /^(hoster_download|download|file|arquivo)(\.zip)?$/i.test(cleanedMain);
+    if (Array.isArray(item.files) && item.files.length === 1) {
+      const f = item.files[0];
+      const fRaw = String(f.short_name || f.name || '').split('/').pop();
+      const cleanedF = fRaw ? sanitizePathSegment(fRaw) : '';
+      const rawHasPercent = /%[0-9a-f]{2}/i.test(rawNameStr);
+      if (!isGenericMain && (rawHasPercent || /\.[a-z0-9]{2,5}$/i.test(cleanedMain))) {
+        return cleanedMain;
+      }
+      if (cleanedF && !/^(hoster_download|download|file|arquivo)(\.zip)?$/i.test(cleanedF)) {
+        return cleanedF;
+      }
+    }
+    return !isGenericMain ? cleanedMain : null;
+  };
+
+  // 0. Sonda imediata de cache/CDN antes de entrar em espera: se o arquivo ja estiver Cached/Download Ready, baixa na hora!
+  if (torboxId) {
+    const instantUrl = await requestDirectOnce(currentFileId);
+    if (instantUrl) {
+      console.log(`[Torbox Resolver] Arquivo ${torboxId} ja esta CACHED/pronto na nuvem! Link CDN obtido instantaneamente.`);
+      if (typeof onStatusUpdate === 'function') {
+        onStatusUpdate('Concluído no Torbox! Iniciando download local...', 100);
+      }
+      return { directUrl: instantUrl, referer: 'https://torbox.app/' };
+    }
+  }
+
+  // Monitora continuamente o progresso na nuvem do Torbox ate obter uma URL CDN REAL (ate ~45 minutos).
+  // NUNCA abandona o loop retornando redirect=true antes do CDN estar realmente disponivel!
+  const maxPollingAttempts = 900;
+  let lastPercent = -1;
+  let lastLoggedState = '';
+  let stagnantTicks = 0;
+  let missingTicks = 0;
+
+  for (let attempt = 0; attempt < maxPollingAttempts; attempt++) {
+    if (abortSignal && abortSignal.aborted) {
+      throw new Error('Download cancelado');
+    }
+
+    try {
+      const item = await fetchSingleItemStatus();
 
       if (item) {
+        missingTicks = 0;
         const rawProg = item.progress !== undefined ? item.progress : 0;
-        percent = Math.min(100, Math.round(rawProg <= 1 ? rawProg * 100 : rawProg));
-        stateStr = (item.download_state || '').toLowerCase();
-        isCloudReady = !!item.download_finished || stateStr === 'completed' || stateStr === 'seeding' || stateStr === 'cached' || percent >= 100;
+        const percent = Math.min(100, Math.round(rawProg <= 1 ? rawProg * 100 : rawProg));
+        const stateStr = String(item.download_state || '').toLowerCase();
+        const isCloudReady = isTorboxItemReady(item);
+        const liveResolvedName = extractCleanTorboxItemName(item);
+        const liveResolvedSize = item.size || (Array.isArray(item.files) && item.files.length === 1 ? item.files[0].size : 0) || 0;
+        const liveMeta = (liveResolvedName || liveResolvedSize > 0) ? { name: liveResolvedName, size: liveResolvedSize } : null;
 
-        if (stateStr.includes('error') || stateStr.includes('failed') || stateStr.includes('cancelled')) {
+        // Assim que o Torbox indexar um arquivo unico em item.files, alterna de zip para o file_id real
+        if (Array.isArray(item.files) && item.files.length === 1 && item.files[0].id !== undefined) {
+          currentFileId = item.files[0].id;
+          effectiveIsZip = false;
+        }
+
+        const stateSig = `${stateStr}|${percent}|${!!item.cached}|${!!item.download_finished}|${!!item.download_present}`;
+        if (stateSig !== lastLoggedState) {
+          lastLoggedState = stateSig;
+          console.log(`[Torbox Resolver] Status ID=${torboxId}: state=${item.download_state || 'unknown'} progress=${percent}% cached=${!!item.cached} finished=${!!item.download_finished} present=${!!item.download_present}`);
+        }
+
+        if (stateStr.includes('error') || stateStr.includes('failed') || stateStr.includes('cancelled') || stateStr === 'expired') {
           throw new Error(`Download falhou nos servidores do Torbox: ${item.download_state || 'Erro no servidor'}`);
         }
 
-        if (isCloudReady) {
+        // Quando a nuvem indicar concluido OU atingir 99-100%, tenta obter o link CDN real imediatamente dentro do proprio loop!
+        if (isCloudReady || percent >= 99) {
           if (typeof onStatusUpdate === 'function') {
-            onStatusUpdate('Concluído no Torbox! Gerando link de alta velocidade...', 100);
+            const finalizingMsg = isCloudReady
+              ? 'Concluído no Torbox! Obtendo link CDN...'
+              : `Torbox finalizando no servidor (${percent}%)...`;
+            onStatusUpdate(finalizingMsg, isCloudReady ? 99 : Math.min(99, percent), liveMeta);
           }
-          break;
+          const cdnProbe = await requestDirectOnceDetailed(currentFileId);
+          if (cdnProbe.url) {
+            console.log(`[Torbox Resolver] Item ${torboxId} pronto na nuvem e CDN real confirmado! Iniciando download local...`);
+            if (typeof onStatusUpdate === 'function') {
+              onStatusUpdate('Concluído no Torbox! Iniciando download local...', 100, liveMeta);
+            }
+            return {
+              directUrl: cdnProbe.url,
+              referer: 'https://torbox.app/',
+              resolvedName: liveResolvedName,
+              resolvedSize: liveResolvedSize
+            };
+          }
+          // Se o Torbox ainda esta finalizando/salvando o arquivo no no CDN, permanece no loop aguardando sem gerar HTTP 500!
+          if (attempt % 4 === 0) {
+            console.log(`[Torbox Resolver] ID=${torboxId} em ${percent}% (${item.download_state || 'finalizando'}), aguardando liberacao do CDN (${cdnProbe.errorMsg || 'ainda nao pronto'})...`);
+          }
         } else {
-          const statusText = `Aguardando download nos servidores do Torbox (${percent}%)...`;
+          if (percent === lastPercent) {
+            stagnantTicks++;
+          } else {
+            lastPercent = percent;
+            stagnantTicks = 0;
+          }
+
+          const stateLabel = item.download_state ? ` (${item.download_state})` : '';
+          const statusText = `Aguardando Torbox na nuvem: ${percent}%${stateLabel}...`;
           if (typeof onStatusUpdate === 'function') {
-            onStatusUpdate(statusText, percent);
+            onStatusUpdate(statusText, percent, liveMeta);
+          }
+
+          // Sonda direta requestdl a cada ~10s ou se o percentual nao mudar por 3 ciclos (captura cache instantaneo mesmo com mylist atrasado)
+          if (attempt > 0 && (attempt % 4 === 0 || stagnantTicks >= 3)) {
+            stagnantTicks = 0;
+            const probe = await requestDirectOnceDetailed(currentFileId);
+            if (probe.url) {
+              console.log(`[Torbox Resolver] Sonda direta confirmou item ${torboxId} CACHED/pronto apesar de mylist reportar ${percent}%!`);
+              if (typeof onStatusUpdate === 'function') {
+                onStatusUpdate('Concluído no Torbox! Iniciando download local...', 100, liveMeta);
+              }
+              return {
+                directUrl: probe.url,
+                referer: 'https://torbox.app/',
+                resolvedName: liveResolvedName,
+                resolvedSize: liveResolvedSize
+              };
+            }
           }
         }
-      } else if (attempt > 2) {
-        // Se após 3 tentativas o item não foi encontrado na lista, pode já ter sido processado ou ser um ID direto
-        console.log(`[Torbox Resolver] Item ${torboxId} não localizado em mylist, tentando obter CDN diretamente...`);
-        break;
+      } else {
+        missingTicks++;
+        if (typeof onStatusUpdate === 'function') {
+          onStatusUpdate('Aguardando Torbox registrar download na nuvem...', 0);
+        }
+        if (missingTicks % 3 === 0) {
+          const probe = await requestDirectOnceDetailed(currentFileId);
+          if (probe.url) {
+            console.log(`[Torbox Resolver] Sonda direta obteve CDN para ID=${torboxId} antes de aparecer em mylist.`);
+            if (typeof onStatusUpdate === 'function') {
+              onStatusUpdate('Concluído no Torbox! Iniciando download local...', 100);
+            }
+            return { directUrl: probe.url, referer: 'https://torbox.app/' };
+          }
+        }
+        if (missingTicks >= 24) {
+          throw new Error(`Item não encontrado na conta do Torbox após 60s (ID: ${torboxId}).`);
+        }
       }
     } catch (e) {
-      if (e.message && e.message.includes('falhou nos servidores do Torbox')) {
+      if (e.message && (e.message.includes('falhou nos servidores do Torbox') || e.message.includes('Download cancelado') || e.message.includes('Item não encontrado na conta'))) {
         throw e;
       }
       console.warn(`[Torbox Resolver] Checagem de status na nuvem (tentativa ${attempt + 1}):`, e.message);
     }
 
-    await new Promise(r => setTimeout(r, 2500));
+    const pollDelayMs = attempt < 60 ? 2500 : 4000;
+    await new Promise(r => setTimeout(r, pollDelayMs));
   }
 
-  // Nuvem pronta ou item já cached/finalizado: solicita a URL CDN de alta velocidade
-  let dUrl = await requestDirect(currentFileId);
-  if (dUrl) {
-    return { directUrl: dUrl, referer: 'https://torbox.app/' };
-  }
-
-  // Fallback seguro: se a CDN falhar, retorna a URL assinada direta do Torbox com redirect=true
-  const fid = (currentFileId !== undefined && currentFileId !== null) ? currentFileId : 0;
-  const signedUrl = torboxType === 'torrent'
-    ? `https://api.torbox.app/v1/api/torrents/requestdl?token=${encodeURIComponent(apiKey)}&torrent_id=${torboxId}&file_id=${fid}&redirect=true`
-    : `https://api.torbox.app/v1/api/webdl/requestdl?token=${encodeURIComponent(apiKey)}&web_id=${torboxId}&file_id=${fid}&redirect=true`;
-
-  console.log(`[Torbox Resolver] Retornando URL direta assinada para "${torboxId}" (file_id: ${fid}): ${signedUrl}`);
-  return { directUrl: signedUrl, referer: 'https://torbox.app/' };
+  throw new Error(`Torbox não liberou o link CDN dentro do tempo limite de 45 min (ID: ${torboxId}).`);
 }
 
 /**
@@ -733,9 +992,10 @@ async function fetchTorboxUserDownloads(apiKey) {
       const percent = Math.round(rawProg <= 1 ? rawProg * 100 : rawProg);
       const stateLower = (t.download_state || '').toLowerCase();
 
-      const isActive = t.active === true || stateLower === 'downloading';
-      const isQueued = !isActive && (stateLower.includes('queued') || stateLower.includes('waiting') || t.queued === true);
-      const isInactive = !isActive && !isQueued && (
+      const isFinished = isTorboxItemReady(t);
+      const isActive = !isFinished && (t.active === true || stateLower === 'downloading');
+      const isQueued = !isFinished && !isActive && (stateLower.includes('queued') || stateLower.includes('waiting') || t.queued === true);
+      const isInactive = !isFinished && !isActive && !isQueued && (
         t.download_present === false ||
         stateLower === 'expired' ||
         stateLower.includes('failed') ||
@@ -744,13 +1004,6 @@ async function fetchTorboxUserDownloads(apiKey) {
         stateLower === 'metadl' ||
         stateLower.includes('error') ||
         stateLower.includes('cancelled')
-      );
-      const isFinished = !isActive && !isQueued && !isInactive && t.download_present === true && (
-        t.download_finished === true ||
-        stateLower === 'completed' ||
-        stateLower === 'cached' ||
-        stateLower === 'seeding' ||
-        stateLower === 'uploading'
       );
 
       let statusText = isFinished ? 'Concluído' : (isQueued ? 'Em Fila' : (isInactive ? (stateLower === 'expired' ? 'Expirado' : (stateLower.includes('stalled') ? 'Stalled (No Seeds)' : 'Inativo')) : `Baixando (${percent}%)`));
@@ -842,9 +1095,10 @@ async function fetchTorboxUserDownloads(apiKey) {
       const percent = Math.round(rawProg <= 1 ? rawProg * 100 : rawProg);
       const wStateLower = (w.download_state || '').toLowerCase();
 
-      const isActive = w.active === true || wStateLower === 'downloading';
-      const isQueued = !isActive && (wStateLower.includes('queued') || wStateLower.includes('waiting') || w.queued === true);
-      const isInactive = !isActive && !isQueued && (
+      const isFinished = isTorboxItemReady(w);
+      const isActive = !isFinished && (w.active === true || wStateLower === 'downloading');
+      const isQueued = !isFinished && !isActive && (wStateLower.includes('queued') || wStateLower.includes('waiting') || w.queued === true);
+      const isInactive = !isFinished && !isActive && !isQueued && (
         w.download_present === false ||
         wStateLower === 'expired' ||
         wStateLower.includes('failed') ||
@@ -853,13 +1107,6 @@ async function fetchTorboxUserDownloads(apiKey) {
         wStateLower === 'metadl' ||
         wStateLower.includes('error') ||
         wStateLower.includes('cancelled')
-      );
-      const isFinished = !isActive && !isQueued && !isInactive && w.download_present === true && (
-        w.download_finished === true ||
-        wStateLower === 'completed' ||
-        wStateLower === 'cached' ||
-        wStateLower === 'seeding' ||
-        wStateLower === 'uploading'
       );
 
       let statusText = isFinished ? 'Concluído' : (isQueued ? 'Em Fila' : (isInactive ? (wStateLower === 'expired' ? 'Expirado' : 'Inativo') : `Baixando (${percent}%)`));
@@ -975,6 +1222,7 @@ async function controlTorboxItem(id, type = 'torrent', action = 'delete', apiKey
 
 module.exports = {
   isTorboxUrl,
+  isTorboxItemReady,
   testTorboxApiKey,
   scanTorboxLink,
   resolveTorboxDirectUrl,

@@ -15,7 +15,13 @@ let bridgeCallbacks = {
   scanUrl: async () => [],
   getConfig: () => ({}),
   setConfig: () => {},
-  getSpeedStats: () => ({ speedMBs: 0, activeCount: 0 })
+  getSpeedStats: () => ({ speedMBs: 0, activeCount: 0 }),
+  getPendingHandoffs: () => [],
+  completeBrowserHandoff: () => false,
+  failBrowserHandoff: () => false,
+  getLearningProfile: () => ({ enabled: true, version: 1, learnedHosters: [], learnedOriginSites: [] }),
+  getLearningVersion: () => 1,
+  recordLearningEvent: () => {}
 };
 
 function startBridgeServer(callbacks) {
@@ -89,6 +95,9 @@ function startBridgeServer(callbacks) {
           isCompleted: isFinished,
           torboxConfigured,
           torboxKeyMasked,
+          torboxForServices: appConfig.torboxForServices || {},
+          torboxServicesVersion: appConfig.torboxServicesUpdatedAt || 0,
+          learningVersion: bridgeCallbacks.getLearningVersion ? bridgeCallbacks.getLearningVersion() : 1,
           items: prioritizedItems.slice(0, 150).map(i => ({
             id: i.id,
             name: i.name,
@@ -98,6 +107,7 @@ function startBridgeServer(callbacks) {
             size: i.size || 0,
             sizeFormatted: i.sizeFormatted || '',
             service: i.service || '',
+            isTorbox: !!(i.isTorbox === true || i.torboxType || (i.torboxId && Number(i.torboxId) > 0) || String(i.id || '').startsWith('torbox_')),
             type: i.type || '',
             url: i.url || i.directUrl || i.sourceUrl || null,
             sourceUrl: i.sourceUrl || i.bunkrPageUrl || i.url || null,
@@ -252,7 +262,9 @@ function startBridgeServer(callbacks) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           monitoringMode: config.extensionMonitoringMode || 'supported',
-          telemetryEnabled: config.telemetryEnabled !== false
+          telemetryEnabled: config.telemetryEnabled !== false,
+          torboxForServices: config.torboxForServices || {},
+          torboxServicesVersion: config.torboxServicesUpdatedAt || 0
         }));
       } else if (req.method === 'POST') {
         let body = '';
@@ -271,6 +283,93 @@ function startBridgeServer(callbacks) {
           }
         });
       }
+      return;
+    }
+
+    // 4.5. GET /api/handoff/pending - Lista downloads aguardando captura pelo navegador externo
+    if (req.method === 'GET' && pathname === '/api/handoff/pending') {
+      try {
+        const handoffs = bridgeCallbacks.getPendingHandoffs ? bridgeCallbacks.getPendingHandoffs() : [];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, handoffs }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+      return;
+    }
+
+    // 4.6. POST /api/handoff/complete - Recebe URL direta capturada pela extensao no navegador real
+    if (req.method === 'POST' && pathname === '/api/handoff/complete') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const matched = bridgeCallbacks.completeBrowserHandoff ? !!bridgeCallbacks.completeBrowserHandoff(payload) : false;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, matched }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 4.65. POST /api/handoff/fail - Reporta bloqueio/cota imediata na pagina aberta pelo navegador externo
+    if (req.method === 'POST' && pathname === '/api/handoff/fail') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const matched = bridgeCallbacks.failBrowserHandoff ? !!bridgeCallbacks.failBrowserHandoff(payload) : false;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, matched }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // 4.7. GET /api/learning/profile - Perfil de aprendizado adaptativo sincronizado com a extensao
+    if (req.method === 'GET' && pathname === '/api/learning/profile') {
+      try {
+        const profile = bridgeCallbacks.getLearningProfile
+          ? bridgeCallbacks.getLearningProfile()
+          : { enabled: true, version: 1, learnedHosters: [], learnedOriginSites: [] };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, ...profile }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+      return;
+    }
+
+    // 4.8. POST /api/learning/event - Recebe eventos de captura/download aprendidos no navegador
+    if (req.method === 'POST' && pathname === '/api/learning/event') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          if (bridgeCallbacks.recordLearningEvent) {
+            bridgeCallbacks.recordLearningEvent(payload);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            success: true,
+            version: bridgeCallbacks.getLearningVersion ? bridgeCallbacks.getLearningVersion() : 1
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
       return;
     }
 

@@ -156,61 +156,39 @@
 
         <div class="config-card">
           <div class="card-header">
-            <h2>Provedores com Detecção e Download Automático</h2>
+            <div>
+              <h2>Captura e Download Automático (Somente com Nexus PC Aberto)</h2>
+              <p class="card-subtitle">Quando ativado e o Nexus Desktop estiver aberto no computador, links suportados (incluindo DataNodes) são capturados e iniciados automaticamente conforme a regra de cada site abaixo. Se o Nexus estiver fechado, nada é capturado automaticamente.</p>
+            </div>
+            <label class="toggle-telemetry">
+              <input type="checkbox" id="opt-auto-capture">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="config-card">
+          <div class="card-header">
+            <div>
+              <h2>Roteamento por Site / Serviço (Botão de 3 Estágios)</h2>
+              <p class="card-subtitle">Escolha única por serviço: defina se a extensão força o download pelo Torbox antes do Nexus, baixa direto somente pelo Nexus Downloader ou não captura arquivos desse site.</p>
+            </div>
             <span class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
           </div>
-          <div class="providers-badges-grid">
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">GoFile</span>
-              <span class="prov-tag">Álbuns & Pastas</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">Bunkr</span>
-              <span class="prov-tag">Mídia & CDN</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">Google Drive</span>
-              <span class="prov-tag">Pastas & Arquivos</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">TeraBox</span>
-              <span class="prov-tag">1024Tera & Pastas</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">MediaFire</span>
-              <span class="prov-tag">Lotes Diretos</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">PixelDrain</span>
-              <span class="prov-tag">Listas e Arquivos</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">DataNodes</span>
-              <span class="prov-tag">Direto / Torbox</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">FileKeeper</span>
-              <span class="prov-tag">Alta Velocidade</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">Send.cm / Vik1ng</span>
-              <span class="prov-tag">Download Direto</span>
-            </div>
-            <div class="provider-badge-item active">
-              <span class="prov-dot"></span>
-              <span class="prov-name">Turbo.cr / Drime</span>
-              <span class="prov-tag">Arquivos & Pastas</span>
-            </div>
+
+          <div class="routing-legend">
+            <span class="routing-legend-item stage-torbox"><span class="legend-dot"></span><strong>1. Torbox + Nexus:</strong> baixa pelo Torbox e depois o Nexus Downloader faz o download</span>
+            <span class="routing-legend-item stage-nexus"><span class="legend-dot"></span><strong>2. Somente Nexus:</strong> baixa somente pelo Nexus Downloader</span>
+            <span class="routing-legend-item stage-off"><span class="legend-dot"></span><strong>3. Não Capturar:</strong> não captura arquivos desse site</span>
           </div>
+
+          <div class="routing-bulk-actions">
+            <button type="button" class="btn-paste" id="btn-routing-all-torbox">Todos: Torbox + Nexus</button>
+            <button type="button" class="btn-paste" id="btn-routing-all-nexus">Todos: Somente Nexus</button>
+            <button type="button" class="btn-paste" id="btn-routing-reset">Restaurar Padrões</button>
+          </div>
+
+          <div class="service-routing-list" id="service-routing-list"></div>
         </div>
       </section>
 
@@ -288,6 +266,20 @@
           <div class="path-box">
             <code>C:\Users\alazt\Documents\GitHub\Projetos\Telemetria\Nexus Downloader</code>
           </div>
+        </div>
+
+        <div class="config-card">
+          <div class="card-header">
+            <div>
+              <h2>Aprendizado Adaptativo Sincronizado (Sites & Hosters)</h2>
+              <p class="card-subtitle">A extensão e o programa aprendem continuamente os portais acessados, sufixos de títulos, botões de download e novos domínios de hosters.</p>
+            </div>
+            <span class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#c084fc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"/><line x1="9" y1="21" x2="15" y2="21"/></svg></span>
+          </div>
+          <p id="opt-adaptive-summary" style="font-size: 0.85rem; color: #cbd5e1; line-height: 1.5; margin-bottom: 10px;">
+            Sincronizando memória aprendida com o Nexus Desktop...
+          </p>
+          <div id="opt-adaptive-tags" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
         </div>
       </section>
 

@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('api', {
   openExtensionFolder: () => ipcRenderer.invoke('open-extension-folder'),
   syncTelemetryNow: () => ipcRenderer.invoke('sync-telemetry-now'),
   openTelemetryFolder: () => ipcRenderer.invoke('open-telemetry-folder'),
+  getAdaptiveLearningStats: () => ipcRenderer.invoke('get-adaptive-learning-stats'),
+  clearAdaptiveLearningMemory: () => ipcRenderer.invoke('clear-adaptive-learning-memory'),
   getBridgeStatus: () => ipcRenderer.invoke('get-bridge-status'),
 
   // Autenticação
@@ -44,6 +46,10 @@ contextBridge.exposeInMainWorld('api', {
     // Remove listeners antigos antes de adicionar um novo para evitar vazamentos
     ipcRenderer.removeAllListeners('queue-updated');
     ipcRenderer.on('queue-updated', (event, queue) => callback(queue));
+  },
+  onConfigUpdated: (callback) => {
+    ipcRenderer.removeAllListeners('config-updated');
+    ipcRenderer.on('config-updated', (event, cfg) => callback(cfg));
   },
 
   // Auto Updater

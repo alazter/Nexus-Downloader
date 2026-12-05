@@ -28,6 +28,19 @@ const { isFileKeeperUrl, scanFileKeeperLink, resolveFileKeeperDirectUrl } = requ
 const { isGoogleDriveUrl, extractDriveId, scanPublicGoogleDriveFolder, scanPublicGoogleDriveFile, resolveGoogleDriveDirectUrl } = require('./gdrive-scanner');
 const { startBridgeServer, getBridgeActivity } = require('./bridge-server');
 const { initTelemetry, getTelemetryLogsDir, recordDownloadSuccess, recordDownloadFailure, syncWithGoogleDrive } = require('./telemetry-manager');
+const {
+  initAdaptiveLearner,
+  clearAdaptiveMemory,
+  learnHosterUrlSample,
+  recordCaptureEvent,
+  recordFilenameResolved,
+  lookupResolvedUrlMeta,
+  recordDownloadOutcome,
+  getLearnedHosterScoreBonus,
+  getLearnedProfileForExtension,
+  getAdaptiveSummaryStats,
+  getLearningVersion
+} = require('./adaptive-learner');
 
 // Desativa o congelamento de processos/rede do Chromium em segundo plano quando os monitores desligam
 app.commandLine.appendSwitch('disable-background-timer-throttling');
@@ -102,6 +115,7 @@ let config = {
   minimizeToTray: false,
   extensionMonitoringMode: 'supported',
   telemetryEnabled: true,
+  adaptiveLearningEnabled: true,
   downloadMode: 'single', // Legado
   torboxApiKey: '',
   torboxEnabled: false,
@@ -211,6 +225,31 @@ function isTorboxEnabledForService(service) {
     return config.torboxForServices[s];
   }
   return false;
+}
+
+function shouldUseTorboxForItem(queueItem, serviceKey) {
+  if (!config.torboxEnabled || !config.torboxApiKey || config.torboxApiKey.trim().length === 0) return false;
+  // Se o usuario desabilitou explicitamente este servico na extensao (estagio 3), nao usa Torbox
+  if (queueItem && queueItem.routingMode === 'disabled') return false;
+  // Prioriza a chave ON/OFF do servico em Ajustes -> "Forcar Resolucao via Torbox por Servico" do Nexus Desktop
+  if (serviceKey && typeof serviceKey === 'string') {
+    let s = serviceKey.toLowerCase().trim();
+    if (s === 'vik1ng' || s === 'vikingfile' || s === 'vik1ngf1le') s = 'vik1ngfile';
+    if (s === 'onedrive' || s === 'sharepoint' || s === '1drv.ms') s = 'onedrive';
+    if (s === 'send.now' || s === 'send.cm') s = 'send';
+    if (s === 'rapidgator' || s === 'rg.to') s = 'rapidgator';
+    if (s === 'turbo.cr' || s === 'turbo.pw') s = 'turbo';
+    if (s === 'mega' || s === 'mega.nz' || s === 'mega.io') s = 'mega';
+    if (s === 'datanodes' || s === 'datanodes.to') s = 'datanodes';
+    if (s === 'filekeeper' || s === 'filekeeper.net') s = 'filekeeper';
+    if (s === 'generic' || s === 'generico' || s === 'sites genericos') s = 'generic';
+    if (config.torboxForServices && typeof config.torboxForServices[s] === 'boolean') {
+      return config.torboxForServices[s];
+    }
+  }
+  if (queueItem && queueItem.routingMode === 'torbox_nexus') return true;
+  if (queueItem && queueItem.routingMode === 'nexus_only') return false;
+  return isTorboxEnabledForService(serviceKey);
 }
 
 // Carregar configurações salvas
@@ -343,7 +382,20 @@ function saveQueue() {
       gdriveFileId: item.gdriveFileId || null,
       resourceKey: item.resourceKey || null,
       preserveRelativePath: !!item.preserveRelativePath,
+      needsBrowserFallback: !!item.needsBrowserFallback,
+      routingMode: item.routingMode || null,
       service: item.service || null,
+      torboxType: item.torboxType || null,
+      torboxId: item.torboxId || 0,
+      torboxFileId: (item.torboxFileId !== undefined && item.torboxFileId !== null) ? item.torboxFileId : 0,
+      isTorbox: !!item.isTorbox,
+      isZipDownload: !!item.isZipDownload,
+      isPlaceholderName: item.isPlaceholderName !== undefined ? !!item.isPlaceholderName : undefined,
+      originalUrl: item.originalUrl || item.sourceUrl || item.url || null,
+      originPageUrl: item.originPageUrl || null,
+      originPageTitle: item.originPageTitle || null,
+      alternateMirrors: Array.isArray(item.alternateMirrors) ? item.alternateMirrors : null,
+      multiUpUrl: item.multiUpUrl || null,
       teraboxUrl: item.teraboxUrl || null,
       teraboxDlink: item.teraboxDlink || null,
       teraboxCookie: item.teraboxCookie || null,
@@ -402,8 +454,9 @@ function loadQueue() {
           }
 
           const isInvalidUrlErr = (item.error || '').includes('Invalid URL');
+          const isTransientTimeoutErr = (item.error || '').includes('ETIMEDOUT') || (item.error || '').includes('Tempo limite de conexão');
           const isBunkrPageOrOffErr = (item.error || '').includes('marcado como off-line') || (item.error || '').includes('página HTML em vez do arquivo');
-          const shouldResetError = isInvalidUrlErr || (item.id && item.id.startsWith('bunkr_') && isBunkrPageOrOffErr);
+          const shouldResetError = isInvalidUrlErr || isTransientTimeoutErr || (item.id && item.id.startsWith('bunkr_') && isBunkrPageOrOffErr);
 
           return {
             ...item,
@@ -419,6 +472,11 @@ function loadQueue() {
           };
         });
         console.log(`Fila persistida carregada com ${downloadQueue.length} itens.`);
+        downloadQueue.forEach(qItem => {
+          if (qItem.status === 'pending') {
+            scheduleTorboxPreSubmit(qItem);
+          }
+        });
         processQueue();
       }
     } catch (err) {
@@ -428,12 +486,69 @@ function loadQueue() {
 }
 
 // Criação da janela do Electron
+function clampWindowBoundsToWorkArea(rawBounds, strictFullFit = true) {
+  try {
+    const displays = screen.getAllDisplays();
+    const primary = screen.getPrimaryDisplay();
+    let targetDisplay = primary;
+
+    if (typeof rawBounds.x === 'number' && typeof rawBounds.y === 'number') {
+      const centerX = rawBounds.x + (rawBounds.width || 1080) / 2;
+      const centerY = rawBounds.y + (rawBounds.height || 720) / 2;
+      const matched = displays.find(d => {
+        const wa = d.workArea;
+        return centerX >= wa.x && centerX <= wa.x + wa.width &&
+               centerY >= wa.y && centerY <= wa.y + wa.height;
+      });
+      if (matched) targetDisplay = matched;
+    }
+
+    const wa = targetDisplay.workArea;
+    const width = Math.min(Math.max(rawBounds.width || 1080, 980), wa.width);
+    const height = Math.min(Math.max(rawBounds.height || 720, 680), wa.height);
+
+    let x = typeof rawBounds.x === 'number' ? rawBounds.x : Math.round(wa.x + (wa.width - width) / 2);
+    let y = typeof rawBounds.y === 'number' ? rawBounds.y : Math.round(wa.y + (wa.height - height) / 2);
+
+    // Nunca permite que a barra de titulo fique acima do topo do monitor (y < wa.y)
+    if (strictFullFit) {
+      x = Math.max(wa.x, Math.min(x, wa.x + wa.width - width));
+      y = Math.max(wa.y, Math.min(y, wa.y + wa.height - height));
+    } else {
+      x = Math.max(wa.x - Math.floor(width * 0.4), Math.min(x, wa.x + wa.width - 200));
+      y = Math.max(wa.y, Math.min(y, wa.y + wa.height - 120));
+    }
+
+    return { width, height, x, y };
+  } catch (e) {
+    return { width: 1080, height: 720 };
+  }
+}
+
+function centerMainWindowOnScreen() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    const wa = screen.getPrimaryDisplay().workArea;
+    const cur = mainWindow.getBounds();
+    const width = Math.min(Math.max(cur.width || 1080, 980), wa.width);
+    const height = Math.min(Math.max(cur.height || 720, 680), wa.height);
+    const x = Math.round(wa.x + (wa.width - width) / 2);
+    const y = Math.round(wa.y + (wa.height - height) / 2);
+    mainWindow.setBounds({ x, y, width, height });
+    mainWindow.show();
+    mainWindow.focus();
+  } catch (e) {}
+}
+
 function createWindow() {
   const winState = config.windowState || { width: 1080, height: 720, isMaximized: false };
+  const safeBounds = clampWindowBoundsToWorkArea(winState, true);
 
   const winOptions = {
-    width: winState.width || 1080,
-    height: winState.height || 720,
+    width: safeBounds.width,
+    height: safeBounds.height,
     minWidth: 980,
     minHeight: 680,
     frame: true,
@@ -448,19 +563,9 @@ function createWindow() {
     icon: path.join(__dirname, 'renderer', 'icon.png')
   };
 
-  if (typeof winState.x === 'number' && typeof winState.y === 'number') {
-    try {
-      const displays = screen.getAllDisplays();
-      const isVisible = displays.some(d => {
-        const b = d.bounds;
-        return winState.x >= b.x - 100 && winState.x <= b.x + b.width - 100 &&
-               winState.y >= b.y - 100 && winState.y <= b.y + b.height - 100;
-      });
-      if (isVisible) {
-        winOptions.x = winState.x;
-        winOptions.y = winState.y;
-      }
-    } catch (e) {}
+  if (typeof safeBounds.x === 'number' && typeof safeBounds.y === 'number') {
+    winOptions.x = safeBounds.x;
+    winOptions.y = safeBounds.y;
   }
 
   mainWindow = new BrowserWindow(winOptions);
@@ -474,17 +579,18 @@ function createWindow() {
 
   let saveStateTimeout = null;
   const saveWindowState = () => {
-    if (!mainWindow) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
     clearTimeout(saveStateTimeout);
     saveStateTimeout = setTimeout(() => {
-      if (!mainWindow) return;
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
       const isMaximized = mainWindow.isMaximized();
-      const bounds = mainWindow.getNormalBounds ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+      const rawBounds = mainWindow.getNormalBounds ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+      const clamped = clampWindowBoundsToWorkArea(rawBounds, false);
       config.windowState = {
-        width: bounds.width,
-        height: bounds.height,
-        x: bounds.x,
-        y: bounds.y,
+        width: clamped.width,
+        height: clamped.height,
+        x: clamped.x,
+        y: clamped.y,
         isMaximized: isMaximized
       };
       try {
@@ -492,6 +598,20 @@ function createWindow() {
       } catch (e) {}
     }, 500);
   };
+
+  const keepWindowVisibleOnDisplayChange = () => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return;
+    try {
+      const cur = mainWindow.getBounds();
+      const safe = clampWindowBoundsToWorkArea(cur, true);
+      if (safe.x !== cur.x || safe.y !== cur.y || safe.width !== cur.width || safe.height !== cur.height) {
+        mainWindow.setBounds(safe);
+      }
+    } catch (e) {}
+  };
+
+  screen.on('display-removed', keepWindowVisibleOnDisplayChange);
+  screen.on('display-metrics-changed', keepWindowVisibleOnDisplayChange);
 
   mainWindow.on('resize', saveWindowState);
   mainWindow.on('move', saveWindowState);
@@ -565,9 +685,20 @@ function createTray() {
         click: () => {
           if (mainWindow) {
             if (mainWindow.isMinimized()) mainWindow.restore();
+            const cur = mainWindow.getBounds();
+            const safe = clampWindowBoundsToWorkArea(cur, true);
+            if (!mainWindow.isMaximized() && (cur.y < safe.y || cur.x !== safe.x)) {
+              mainWindow.setBounds(safe);
+            }
             mainWindow.show();
             mainWindow.focus();
           }
+        }
+      },
+      {
+        label: 'Centralizar Janela na Tela',
+        click: () => {
+          centerMainWindowOnScreen();
         }
       },
       { type: 'separator' },
@@ -776,6 +907,10 @@ app.whenReady().then(() => {
   // Inicializa a Telemetria e o Bridge Server local para a Extensão
   try {
     initTelemetry('C:\\Users\\alazt\\Documents\\GitHub\\Projetos\\Telemetria\\Nexus Downloader');
+    initAdaptiveLearner(USER_DATA_PATH, {
+      isEnabled: () => config.adaptiveLearningEnabled !== false,
+      telemetryDir: getTelemetryLogsDir()
+    });
     startBridgeServer({
       getQueue: () => downloadQueue,
       scanUrl: async (targetUrl) => {
@@ -793,6 +928,28 @@ app.whenReady().then(() => {
           const expandedFiles = [];
           for (const item of items) {
             const itemUrl = item.url || item.sourceUrl || item.directUrl || '';
+            try {
+              const cachedUrlMeta = lookupResolvedUrlMeta(itemUrl);
+              if (cachedUrlMeta) {
+                const curCandidate = String(item.filename || item.name || '').trim();
+                if (cachedUrlMeta.name && (!curCandidate || isPlaceholderFilename(curCandidate))) {
+                  item.filename = cachedUrlMeta.name;
+                  item.name = cachedUrlMeta.name;
+                }
+                if (cachedUrlMeta.size > 0 && !item.size) {
+                  item.size = cachedUrlMeta.size;
+                }
+              }
+            } catch (eCacheLookup) {}
+            try {
+              recordCaptureEvent({
+                itemUrl,
+                originPageUrl: item.originPageUrl || item.pageUrl || item.referer || '',
+                originTitle: item.originPageTitle || item.albumTitle || '',
+                selectorHint: item.selectorHint || '',
+                service: item.service || detectHosterNameFromUrl(itemUrl)
+              });
+            } catch (eCapTop) {}
 
             // Se for uma pasta ou álbum que agrupa múltiplos arquivos, expande via scanner nativo
             const isAlbumOrFolder = itemUrl && (
@@ -800,6 +957,7 @@ app.whenReady().then(() => {
               (isMediaFireUrl(itemUrl) && itemUrl.includes('/folder/')) ||
               (isGoFileUrl(itemUrl) && itemUrl.includes('/d/') && !item.fileId && !item.id?.startsWith('gofile_')) ||
               (isTeraBoxUrl(itemUrl) && (itemUrl.includes('/s/') || itemUrl.includes('/sharing/')) && !item.teraboxDlink) ||
+              (isSendUrl(itemUrl) && itemUrl.includes('/s/')) ||
               (itemUrl.includes('drive.google.com') && itemUrl.includes('/folders/') && !item.gdriveFileId && !item.fileId && !(item.id && String(item.id).startsWith('gdrive_')))
             );
 
@@ -812,6 +970,7 @@ app.whenReady().then(() => {
                     s.source = 'extension';
                     s.origin = 'extension';
                     s.isWeb = true;
+                    if (item.routingMode) s.routingMode = item.routingMode;
                   });
                   expandedFiles.push(...scanned);
                   continue;
@@ -831,8 +990,200 @@ app.whenReady().then(() => {
 
             const isGdrive = (item.id && String(item.id).startsWith('gdrive_')) || !!item.gdriveFileId || isGoogleDriveUrl(rawItemUrl) || item.service === 'Google Drive' || item.service === 'gdrive';
             const isMediaFire = (item.id && String(item.id).startsWith('mediafire_')) || isMediaFireUrl(rawItemUrl) || isMediaFireUrl(item.mediafireUrl) || item.service === 'MediaFire' || item.service === 'mediafire';
+            const isDataNodes = (item.id && String(item.id).startsWith('datanodes_')) || isDataNodesUrl(rawItemUrl) || item.service === 'DataNodes' || item.service === 'datanodes';
+            const isFileKeeper = (item.id && String(item.id).startsWith('filekeeper_')) || isFileKeeperUrl(rawItemUrl) || item.service === 'FileKeeper' || item.service === 'filekeeper';
+            const is1Fichier = (item.id && (String(item.id).startsWith('1fichier_') || String(item.id).startsWith('onefichier_'))) || rawItemUrl.toLowerCase().includes('1fichier.com') || item.service === '1Fichier' || item.service === '1fichier';
+            const isRapidgator = (item.id && String(item.id).startsWith('rapidgator_')) || rawItemUrl.toLowerCase().includes('rapidgator') || rawItemUrl.toLowerCase().includes('rg.to') || item.service === 'Rapidgator' || item.service === 'rapidgator';
+            const isMultiUp = (item.id && String(item.id).startsWith('multiup_')) || rawItemUrl.toLowerCase().includes('multiup.io') || rawItemUrl.toLowerCase().includes('multiup.org') || item.service === 'MultiUp' || item.service === 'multiup';
+            const isSendItem = (item.id && String(item.id).startsWith('send_')) || isSendUrl(rawItemUrl) || item.service === 'Send' || item.service === 'send';
             const psnInfo = parsePlayStationCdnInfo(rawItemUrl, item.filename || item.name || '');
             const isPlayStation = (item.id && String(item.id).startsWith('psn_')) || !!psnInfo || item.service === 'PlayStation' || item.service === 'playstation';
+
+            // Resolve links de espelhos MultiUp.io / MultiUp.org automaticamente para o melhor hoster valido + lista de espelhos de failover
+            if (isMultiUp && rawItemUrl) {
+              try {
+                const muFiles = await scanMultiUpLink(rawItemUrl);
+                if (muFiles && muFiles.length > 0) {
+                  muFiles.forEach(mf => {
+                    mf.source = 'extension';
+                    mf.origin = 'extension';
+                    mf.isWeb = true;
+                    mf.originPageUrl = item.originPageUrl || item.pageUrl || null;
+                    mf.originPageTitle = item.originPageTitle || item.albumTitle || null;
+                  });
+                  expandedFiles.push(...muFiles);
+                  continue;
+                }
+              } catch (eMu) {
+                console.warn(`[Bridge Server] Aviso ao resolver MultiUp (${rawItemUrl}):`, eMu.message);
+              }
+            }
+
+            // Links Send.now / Send.cm com roteamento Torbox -> Nexus:
+            // Enfileira IMEDIATAMENTE (<50ms) sem bloquear a UI por 7 segundos; o worker resolve no Torbox e atualiza nome/tamanho ao vivo!
+            if (isSendItem && rawItemUrl && isSendUrl(rawItemUrl)) {
+              const wantTorboxSend = shouldUseTorboxForItem(item, 'send');
+              if (wantTorboxSend && config.torboxApiKey && config.torboxApiKey.trim().length > 0 && !rawItemUrl.includes('/s/')) {
+                const sendCodeMatch = rawItemUrl.match(/\/(?:d\/|f\/)?([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i);
+                const sendCode = (sendCodeMatch && sendCodeMatch[1]) || crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+                const rawName = String(item.filename || item.name || '').replace(/^.*[/\\]/, '').trim();
+                const isRawPureCodePlaceholder = !rawName || /^(?:send(?:\.cm|\.now)?|download|arquivo|file|click\s*here|free\s*download)(?:[._\-\s]|$)/i.test(rawName);
+                const displayName = isRawPureCodePlaceholder ? `Send_${sendCode}` : rawName;
+                expandedFiles.push({
+                  id: `send_${sendCode}`,
+                  fileId: `send_${sendCode}`,
+                  numericId: sendCode,
+                  name: displayName,
+                  folderName: item.folderName || null,
+                  isPlaceholderName: isPlaceholderFilename(displayName),
+                  url: rawItemUrl,
+                  sendUrl: rawItemUrl,
+                  sourceUrl: rawItemUrl,
+                  originalUrl: rawItemUrl,
+                  originPageUrl: item.originPageUrl || item.pageUrl || null,
+                  originPageTitle: item.originPageTitle || item.albumTitle || null,
+                  directUrl: '',
+                  downloadUrl: '',
+                  size: item.size || 0,
+                  sizeFormatted: item.sizeFormatted || '',
+                  service: 'Send',
+                  type: item.type || '.Arquivo',
+                  routingMode: 'torbox_nexus',
+                  isTorbox: true,
+                  isCloudProcessing: true,
+                  cloudProgress: 0,
+                  cloudStatus: 'Enviando para o Torbox...',
+                  cloudMessage: 'Enviando link para o Torbox...',
+                  source: 'extension',
+                  origin: 'extension',
+                  isWeb: true,
+                  isHttpDirect: true
+                });
+                continue;
+              }
+
+              const curSendNm = String(item.filename || item.name || '').trim();
+              if (!curSendNm || isPlaceholderFilename(curSendNm) || !item.size) {
+                try {
+                  const sendScanned = await scanSendLink(rawItemUrl);
+                  if (sendScanned && sendScanned.length > 0) {
+                    sendScanned.forEach(sf => {
+                      sf.source = 'extension';
+                      sf.origin = 'extension';
+                      sf.isWeb = true;
+                      sf.originPageUrl = item.originPageUrl || item.pageUrl || null;
+                      sf.originPageTitle = item.originPageTitle || item.albumTitle || null;
+                      if (item.routingMode) sf.routingMode = item.routingMode;
+                      // NUNCA sobrescreve um nome contextual da extensao por um placeholder "send_codigo"
+                      if (isPlaceholderFilename(sf.name) && curSendNm && !/^send_/i.test(curSendNm)) {
+                        sf.name = curSendNm;
+                        sf.isPlaceholderName = isPlaceholderFilename(curSendNm);
+                      }
+                      if (item.folderName && (!sf.folderName || sf.folderName === 'Downloads')) {
+                        sf.folderName = item.folderName;
+                      }
+                      const splitGrp = extractSplitBaseGroupName(sf.name);
+                      if (splitGrp) {
+                        sf.folderName = splitGrp;
+                        sf.relativePath = `${sanitizePathSegment(splitGrp)}/${sanitizePathSegment(sf.name)}`;
+                        sf.preserveRelativePath = true;
+                        sf.isAvulso = false;
+                        sf.isSingleFile = false;
+                      } else if (sf.folderName) {
+                        sf.relativePath = `${sanitizePathSegment(sf.folderName)}/${sanitizePathSegment(sf.name)}`;
+                      }
+                    });
+                    expandedFiles.push(...sendScanned);
+                    continue;
+                  }
+                } catch (sendScanErr) {
+                  console.warn(`[Bridge Server] Aviso ao enriquecer Send ${rawItemUrl}:`, sendScanErr.message);
+                }
+              }
+            }
+
+            // Ignora paginas intermediarias /download do DataNodes sem codigo de arquivo real
+            if (isDataNodes && rawItemUrl && /^https?:\/\/(?:www\.)?datanodes\.to\/download(?:[/?#]|$)/i.test(rawItemUrl)) {
+              console.log(`[Bridge Server] Ignorando URL intermediaria sem codigo do DataNodes: ${rawItemUrl}`);
+              continue;
+            }
+
+            // Enriquece metadados reais de links DataNodes capturados pela extensao antes de enfileirar
+            // Se roteado para Torbox -> Nexus, enfileira IMEDIATAMENTE (<50ms) sem bloquear a interface
+            if (isDataNodes && rawItemUrl && rawItemUrl.includes('datanodes.to/') && !rawItemUrl.endsWith('/download')) {
+              const wantTorboxDn = shouldUseTorboxForItem(item, 'datanodes');
+              if (wantTorboxDn && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
+                const dnMatch = rawItemUrl.match(/datanodes\.to\/([a-zA-Z0-9_-]+)/i);
+                const dnCode = (dnMatch && dnMatch[1] && dnMatch[1] !== 'download')
+                  ? dnMatch[1]
+                  : crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+                const rawName = String(item.filename || item.name || '').replace(/^.*[/\\]/, '').trim();
+                const isRawPureDnPlaceholder = !rawName || /^(?:datanodes|download|arquivo|file|click\s*here|free\s*download)(?:[._\-\s]|$)/i.test(rawName);
+                const dnDisplayName = isRawPureDnPlaceholder ? `DataNodes_${dnCode}` : rawName;
+                expandedFiles.push({
+                  id: `datanodes_${dnCode}`,
+                  fileId: dnCode,
+                  numericId: dnCode,
+                  name: dnDisplayName,
+                  folderName: item.folderName || null,
+                  isPlaceholderName: isPlaceholderFilename(dnDisplayName),
+                  url: rawItemUrl,
+                  sourceUrl: rawItemUrl,
+                  originalUrl: rawItemUrl,
+                  originPageUrl: item.originPageUrl || item.pageUrl || null,
+                  originPageTitle: item.originPageTitle || item.albumTitle || null,
+                  directUrl: '',
+                  downloadUrl: '',
+                  size: item.size || 0,
+                  sizeFormatted: item.sizeFormatted || '',
+                  service: 'DataNodes',
+                  type: item.type || '.Arquivo',
+                  routingMode: 'torbox_nexus',
+                  isTorbox: true,
+                  isCloudProcessing: true,
+                  cloudProgress: 0,
+                  cloudStatus: 'Enviando para o Torbox...',
+                  cloudMessage: 'Enviando link para o Torbox...',
+                  source: 'extension',
+                  origin: 'extension',
+                  isWeb: true,
+                  isHttpDirect: true
+                });
+                continue;
+              }
+              const curNm = String(item.filename || item.name || '').trim();
+              if (!curNm || /^(datanodes|download|arquivo|free\s*download|click\s*here)/i.test(curNm) || !item.size) {
+                let dnScanned = null;
+                for (let dnTry = 0; dnTry < 2; dnTry++) {
+                  try {
+                    dnScanned = await scanDataNodesLink(rawItemUrl);
+                    if (dnScanned && dnScanned.length > 0 && dnScanned[0].name && !/^(datanodes_|download)/i.test(dnScanned[0].name)) {
+                      break;
+                    }
+                  } catch (dnScanErr) {
+                    console.warn(`[Bridge Server] Aviso ao enriquecer DataNodes (tentativa ${dnTry + 1}) ${rawItemUrl}:`, dnScanErr.message);
+                  }
+                  if (dnTry === 0) await new Promise(r => setTimeout(r, 600));
+                }
+                if (dnScanned && dnScanned.length > 0) {
+                  const dnFirst = dnScanned[0];
+                  dnFirst.source = 'extension';
+                  dnFirst.origin = 'extension';
+                  dnFirst.isWeb = true;
+                  if (item.routingMode) dnFirst.routingMode = item.routingMode;
+                  const splitGrp = extractSplitBaseGroupName(dnFirst.name);
+                  if (splitGrp) {
+                    dnFirst.folderName = splitGrp;
+                    dnFirst.relativePath = `${sanitizePathSegment(splitGrp)}/${sanitizePathSegment(dnFirst.name)}`;
+                    dnFirst.preserveRelativePath = true;
+                    dnFirst.isAvulso = false;
+                    dnFirst.isSingleFile = false;
+                  }
+                  expandedFiles.push(dnFirst);
+                  continue;
+                }
+              }
+            }
 
             let itemId = item.id;
             let fileId = item.fileId || null;
@@ -872,6 +1223,67 @@ app.whenReady().then(() => {
               fileId = item.fileId || fdMatch;
               if (!itemId && fileId) itemId = `fileditch_${fileId}`;
               else if (!itemId) itemId = `fileditch_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+            } else if (isDataNodes) {
+              const dnMatch = rawItemUrl.match(/datanodes\.to\/([a-zA-Z0-9_-]+)/i);
+              const dnCode = (dnMatch && dnMatch[1] !== 'download') ? dnMatch[1] : null;
+              fileId = item.fileId || dnCode || crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+              if (!itemId || itemId === 'datanodes_download') itemId = `datanodes_${fileId}`;
+            } else if (isFileKeeper) {
+              const fkMatch = rawItemUrl.match(/filekeeper\.net\/([a-zA-Z0-9_-]+)/i);
+              fileId = item.fileId || (fkMatch ? fkMatch[1] : crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12));
+              if (!itemId) itemId = `filekeeper_${fileId}`;
+            } else if (is1Fichier) {
+              const f1CodeM = String(rawItemUrl).match(/1fichier\.com\/\?([a-zA-Z0-9_-]{6,40})/i);
+              const f1Code = (f1CodeM && f1CodeM[1]) || crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+              fileId = item.fileId || f1Code;
+              resolvedNumericId = resolvedNumericId || f1Code;
+              if (!itemId) itemId = `1fichier_${fileId}`;
+              const curF1Nm = String(item.filename || item.name || '').trim();
+              if (!curF1Nm || isPlaceholderFilename(curF1Nm) || !item.size) {
+                try {
+                  const f1Scanned = await scan1FichierLink(rawItemUrl);
+                  if (f1Scanned && f1Scanned[0]) {
+                    if (f1Scanned[0].name && !isPlaceholderFilename(f1Scanned[0].name)) {
+                      item.filename = f1Scanned[0].name;
+                      item.name = f1Scanned[0].name;
+                      item.folderName = item.folderName || f1Scanned[0].folderName;
+                      item.relativePath = f1Scanned[0].relativePath;
+                      item.preserveRelativePath = f1Scanned[0].preserveRelativePath;
+                    }
+                    if (f1Scanned[0].size > 0 && !item.size) {
+                      item.size = f1Scanned[0].size;
+                      item.sizeFormatted = f1Scanned[0].sizeFormatted;
+                    }
+                  }
+                } catch (eF1) {}
+              }
+            } else if (isRapidgator) {
+              const rgInfo = parseRapidgatorUrlInfo(rawItemUrl);
+              const rgCode = (rgInfo && rgInfo.code) || crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+              fileId = item.fileId || rgCode;
+              resolvedNumericId = resolvedNumericId || rgCode;
+              if (!itemId) itemId = `rapidgator_${fileId}`;
+              // Remove sufixo .html de links Rapidgator (ex: Hyrule_WAoI(...).nup.zip.001.html -> Hyrule_WAoI(...).nup.zip.001)
+              const curCandidateNm = String(item.filename || item.name || '').replace(/\.html?$/i, '').trim();
+              if (rgInfo && rgInfo.fileName && (!curCandidateNm || isPlaceholderFilename(curCandidateNm))) {
+                item.filename = rgInfo.fileName;
+                item.name = rgInfo.fileName;
+              } else if (curCandidateNm) {
+                item.filename = curCandidateNm;
+                item.name = curCandidateNm;
+              }
+              const rgSplitGrp = extractSplitBaseGroupName(item.filename || item.name || '');
+              if (rgSplitGrp && !item.folderName) {
+                item.folderName = sanitizePathSegment(rgSplitGrp);
+                item.relativePath = `${item.folderName}/${sanitizePathSegment(item.filename || item.name)}`;
+                item.preserveRelativePath = true;
+              }
+            } else if (isSendItem) {
+              const sendMatch = rawItemUrl.match(/\/(?:d\/|f\/)?([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/i);
+              const sendCode = (sendMatch && sendMatch[1]) || crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 12);
+              fileId = item.fileId || `send_${sendCode}`;
+              resolvedNumericId = resolvedNumericId || sendCode;
+              if (!itemId) itemId = `send_${sendCode}`;
             } else if (isPlayStation) {
               const psHash = crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 16);
               fileId = item.fileId || `psn_${psHash}`;
@@ -883,9 +1295,14 @@ app.whenReady().then(() => {
             }
 
             let resolvedService = item.service;
-            if (!resolvedService || resolvedService === 'Extension' || resolvedService === 'Web') {
+            if (!resolvedService || resolvedService === 'Extension' || resolvedService === 'Web' || resolvedService === 'DirectLink') {
               if (isBunkr) resolvedService = 'Bunkr';
               else if (isGdrive) resolvedService = 'Google Drive';
+              else if (isDataNodes) resolvedService = 'DataNodes';
+              else if (isFileKeeper) resolvedService = 'FileKeeper';
+              else if (is1Fichier) resolvedService = '1Fichier';
+              else if (isRapidgator) resolvedService = 'Rapidgator';
+              else if (isSendItem) resolvedService = 'Send';
               else if (isPlayStation) resolvedService = 'PlayStation';
               else if (isFilester) resolvedService = 'Filester';
               else if (isMegaUp) resolvedService = 'MegaUp';
@@ -914,6 +1331,9 @@ app.whenReady().then(() => {
               url: item.url || rawItemUrl,
               directUrl: isMediaFire ? (hasDirectMfCdn ? item.directUrl : '') : (item.directUrl || item.url || rawItemUrl),
               sourceUrl: item.sourceUrl || item.url || rawItemUrl,
+              originalUrl: item.originalUrl || item.sourceUrl || item.url || rawItemUrl,
+              originPageUrl: item.originPageUrl || item.pageUrl || null,
+              originPageTitle: item.originPageTitle || item.albumTitle || null,
               downloadUrl: isMediaFire ? (hasDirectMfCdn ? item.directUrl : '') : (item.downloadUrl || item.directUrl || item.url || rawItemUrl),
               bunkrPageUrl: isBunkr ? (item.url || item.sourceUrl || rawItemUrl) : null,
               mediafireUrl: resolvedMfUrl,
@@ -935,6 +1355,7 @@ app.whenReady().then(() => {
               megaNodeId: item.megaNodeId || null,
               megaFileKeyHex: item.megaFileKeyHex || null,
               headers: item.headers || null,
+              routingMode: item.routingMode || null,
               isHttpDirect: item.isHttpDirect !== undefined ? item.isHttpDirect : true
             });
           }
@@ -969,8 +1390,54 @@ app.whenReady().then(() => {
       },
       getConfig: () => config,
       setConfig: (newCfg) => {
-        config = { ...config, ...newCfg };
+        if (!newCfg || typeof newCfg !== 'object') return;
+        const hasTorboxSvcUpdate = !!(newCfg.torboxForServices && typeof newCfg.torboxForServices === 'object');
+        config = {
+          ...config,
+          ...newCfg,
+          downloadModes: {
+            ...config.downloadModes,
+            ...(newCfg.downloadModes || {})
+          },
+          torboxForServices: {
+            ...config.torboxForServices,
+            ...(newCfg.torboxForServices || {})
+          },
+          serviceMaxConcurrent: {
+            ...config.serviceMaxConcurrent,
+            ...(newCfg.serviceMaxConcurrent || {})
+          }
+        };
+        if (hasTorboxSvcUpdate) {
+          config.torboxServicesUpdatedAt = Date.now();
+        }
         saveConfig();
+        if (hasTorboxSvcUpdate) {
+          downloadQueue.forEach(item => {
+            if (item.status === 'pending') {
+              const sKey = getItemServiceKey(item);
+              if (shouldUseTorboxForItem(item, sKey)) {
+                item.routingMode = 'torbox_nexus';
+                if (!item.torboxId) scheduleTorboxPreSubmit(item);
+              } else {
+                item.routingMode = 'nexus_only';
+                item.isTorbox = false;
+                delete item.torboxType;
+                delete item.torboxId;
+                delete item.torboxFileId;
+                item.isCloudProcessing = false;
+                delete item.cloudMessage;
+                delete item.cloudProgress;
+                delete item.cloudStatus;
+              }
+            }
+          });
+          updateQueueUI();
+          processQueue();
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('config-updated', config);
+        }
       },
       getSpeedStats: () => {
         let totalSpeedBytes = 0;
@@ -985,6 +1452,103 @@ app.whenReady().then(() => {
           speedMBs: parseFloat((totalSpeedBytes / (1024 * 1024)).toFixed(2)),
           activeCount
         };
+      },
+      getPendingHandoffs: () => {
+        const now = Date.now();
+        const active = [];
+        for (const [id, entry] of pendingBrowserHandoffs.entries()) {
+          if (now - entry.createdAt > 10 * 60 * 1000) {
+            pendingBrowserHandoffs.delete(id);
+            continue;
+          }
+          active.push({
+            id: entry.id,
+            targetUrl: entry.targetUrl,
+            host: entry.host,
+            name: entry.name,
+            createdAt: entry.createdAt
+          });
+        }
+        return active;
+      },
+      completeBrowserHandoff: (payload) => {
+        if (!payload || !payload.directUrl || !String(payload.directUrl).startsWith('http')) {
+          return false;
+        }
+        let targetEntry = null;
+        if (payload.handoffId && pendingBrowserHandoffs.has(payload.handoffId)) {
+          targetEntry = pendingBrowserHandoffs.get(payload.handoffId);
+        }
+        if (!targetEntry) {
+          const refLower = String(payload.referrer || '').toLowerCase();
+          const urlLower = String(payload.directUrl || '').toLowerCase();
+          for (const entry of pendingBrowserHandoffs.values()) {
+            const root = String(entry.host || '').split('.').slice(-2).join('.');
+            if (root && root.length >= 4 && ((refLower && refLower.includes(root)) || (urlLower && urlLower.includes(root)))) {
+              targetEntry = entry;
+              break;
+            }
+          }
+        }
+        if (!targetEntry) return false;
+
+        pendingBrowserHandoffs.delete(targetEntry.id);
+        targetEntry.resolveHandoff(payload);
+        return true;
+      },
+      failBrowserHandoff: (payload) => {
+        if (!payload || typeof payload !== 'object') return false;
+        let targetEntry = null;
+        if (payload.handoffId && pendingBrowserHandoffs.has(payload.handoffId)) {
+          targetEntry = pendingBrowserHandoffs.get(payload.handoffId);
+        }
+        if (!targetEntry) {
+          const urlLower = String(payload.url || '').toLowerCase();
+          const hostLower = String(payload.host || '').toLowerCase();
+          for (const entry of pendingBrowserHandoffs.values()) {
+            const entryUrlLower = String(entry.targetUrl || '').toLowerCase();
+            const root = String(entry.host || '').split('.').slice(-2).join('.');
+            if (urlLower && entryUrlLower && (urlLower === entryUrlLower || urlLower.includes(entryUrlLower) || entryUrlLower.includes(urlLower))) {
+              targetEntry = entry;
+              break;
+            }
+            if (root && root.length >= 4 && ((hostLower && hostLower.includes(root)) || (urlLower && urlLower.includes(root)))) {
+              targetEntry = entry;
+              break;
+            }
+          }
+        }
+        if (!targetEntry || typeof targetEntry.failHandoff !== 'function') return false;
+        pendingBrowserHandoffs.delete(targetEntry.id);
+        targetEntry.failHandoff(payload);
+        return true;
+      },
+      getLearningProfile: () => getLearnedProfileForExtension(),
+      getLearningVersion: () => getLearningVersion(),
+      recordLearningEvent: (payload) => {
+        if (!payload || typeof payload !== 'object') return;
+        if (payload.type === 'capture') {
+          recordCaptureEvent({
+            itemUrl: payload.itemUrl || '',
+            originPageUrl: payload.originPageUrl || '',
+            originTitle: payload.originTitle || '',
+            selectorHint: payload.selectorHint || '',
+            service: payload.service || ''
+          });
+        } else if (payload.type === 'browser_download') {
+          recordDownloadOutcome({
+            item: {
+              originalUrl: payload.referrer || payload.itemUrl || '',
+              url: payload.referrer || payload.itemUrl || '',
+              originPageUrl: payload.originPageUrl || '',
+              service: payload.service || ''
+            },
+            success: payload.success !== false,
+            usedTorbox: false,
+            speedMBs: payload.speedMBs || 0,
+            finalDirectUrl: payload.finalDirectUrl || ''
+          });
+        }
       }
     });
   } catch (err) {
@@ -1194,11 +1758,15 @@ function updateQueueUI() {
       eta: item.eta,
       error: item.error,
       completedAt: item.completedAt || null,
+      isCloudProcessing: !!item.isCloudProcessing,
+      isFinished: !!item.isFinished,
+      cloudStatus: item.cloudStatus || null,
       cloudMessage: item.cloudMessage,
       cloudProgress: item.cloudProgress,
       torboxType: item.torboxType,
       torboxId: item.torboxId,
       torboxFileId: item.torboxFileId,
+      routingMode: item.routingMode || null,
       sendUrl: (item.sendUrl && isSendUrl(item.sendUrl)) ? item.sendUrl : (isSendUrl(item.url) ? item.url : null),
       url: item.url || item.downloadUrl || item.directUrl || null,
       directUrl: (item.id && item.id.startsWith('bunkr_')) ? null : (item.directUrl || item.url || item.downloadUrl || null),
@@ -1222,7 +1790,7 @@ function getItemServiceKey(item) {
   if (id.startsWith('terabox_') || url.includes('terabox') || url.includes('1024tera') || url.includes('freeterabox')) return 'terabox';
   if (id.startsWith('pixeldrain_') || url.includes('pixeldrain')) return 'pixeldrain';
   if (id.startsWith('gofile_') || url.includes('gofile')) return 'gofile';
-  if (id.startsWith('vik1ng_') || id.startsWith('vik1ngfile_') || url.includes('vik1ngfile') || url.includes('vikingfile')) return 'vik1ngfile';
+  if (id.startsWith('vik1ng_') || id.startsWith('vik1ngfile_') || url.includes('vik1ngfile') || url.includes('vikingfile') || url.includes('vik1ngf1le')) return 'vik1ngfile';
   if (id.startsWith('drime_') || url.includes('drime')) return 'drime';
   if (id.startsWith('turbo_') || url.includes('turbo.cr') || url.includes('turbo.pw')) return 'turbo';
   if (id.startsWith('send_') || url.includes('send.now') || url.includes('send.cm')) return 'send';
@@ -1249,17 +1817,15 @@ function getItemServiceKey(item) {
 function isTorboxCloudPendingItem(item) {
   if (!item || item.status === 'completed') return false;
   const sKey = getItemServiceKey(item);
-  const isTbAllowed = (sKey === 'torbox') 
-    ? (config.torboxEnabled && !!config.torboxApiKey && !!(config.torboxForServices && config.torboxForServices.torbox))
-    : isTorboxEnabledForService(sKey);
+  const isTbAllowed = shouldUseTorboxForItem(item, sKey);
   if (!isTbAllowed) return false;
 
-  const isTorbox = item.id && (item.id.startsWith('torbox_') || item.torboxId || item.torboxType);
+  const isTorbox = (item.id && (item.id.startsWith('torbox_') || item.torboxId || item.torboxType)) || item.routingMode === 'torbox_nexus';
   if (isTorbox && (item.downloadedBytes || 0) === 0) {
     if (item.isCloudProcessing || item.isCloudDownloading) return true;
     if (item.cloudMessage && !item.cloudMessage.toLowerCase().includes('concluído')) return true;
     if (item.cloudProgress !== undefined && item.cloudProgress < 100) return true;
-    if (item.cloudStatus && (item.cloudStatus.includes('Fila') || item.cloudStatus.includes('Baixando') || item.cloudStatus.includes('Processando') || item.cloudStatus.includes('Aguardando'))) return true;
+    if (item.cloudStatus && (item.cloudStatus.includes('Fila') || item.cloudStatus.includes('Baixando') || item.cloudStatus.includes('Processando') || item.cloudStatus.includes('Aguardando') || item.cloudStatus.includes('Enviando'))) return true;
     if (!item.isFinished && item.status !== 'downloading') return true;
   }
   return false;
@@ -1276,24 +1842,29 @@ async function processQueue() {
 
   if (activeLocalCount >= globalMax) return;
 
+  const getEffectivePoolKey = (item) => {
+    const sKey = getItemServiceKey(item);
+    return (shouldUseTorboxForItem(item, sKey) && config.torboxApiKey && config.torboxApiKey.trim().length > 0) ? 'torbox' : sKey;
+  };
+
   const activeCountsByService = {};
   allDownloading.forEach(i => {
     if (!isTorboxCloudPendingItem(i)) {
-      const sKey = getItemServiceKey(i);
-      activeCountsByService[sKey] = (activeCountsByService[sKey] || 0) + 1;
+      const poolKey = getEffectivePoolKey(i);
+      activeCountsByService[poolKey] = (activeCountsByService[poolKey] || 0) + 1;
     }
   });
 
   while (activeLocalCount < globalMax) {
     const nextItem = downloadQueue.find(item => {
       if (item.status !== 'pending') return false;
-      const sKey = getItemServiceKey(item);
-      const activeForService = activeCountsByService[sKey] || 0;
-      const userLimitRaw = (config.serviceMaxConcurrent && config.serviceMaxConcurrent[sKey] !== undefined)
-        ? parseInt(config.serviceMaxConcurrent[sKey], 10)
-        : (sKey === 'torbox' ? 3 : 1);
+      const poolKey = getEffectivePoolKey(item);
+      const activeForService = activeCountsByService[poolKey] || 0;
+      const userLimitRaw = (config.serviceMaxConcurrent && config.serviceMaxConcurrent[poolKey] !== undefined)
+        ? parseInt(config.serviceMaxConcurrent[poolKey], 10)
+        : (poolKey === 'torbox' ? 3 : 1);
       let maxAllowedForService = Math.max(isNaN(userLimitRaw) ? 1 : userLimitRaw, 1);
-      if (sKey === 'generic') {
+      if (poolKey === 'generic') {
         maxAllowedForService = Math.min(maxAllowedForService, 3);
       }
 
@@ -1311,8 +1882,8 @@ async function processQueue() {
     nextItem.speed = 0;
     nextItem.eta = 0;
     
-    const sKey = getItemServiceKey(nextItem);
-    activeCountsByService[sKey] = (activeCountsByService[sKey] || 0) + 1;
+    const poolKey = getEffectivePoolKey(nextItem);
+    activeCountsByService[poolKey] = (activeCountsByService[poolKey] || 0) + 1;
     activeLocalCount++;
     updateQueueUI();
 
@@ -1332,12 +1903,26 @@ async function processQueue() {
     downloadFile(nextItem)
       .then(() => {
         clearTimeout(startTimeoutTimer);
+        const finishedSpeedMBs = nextItem.speed > 0 ? parseFloat((nextItem.speed / (1024 * 1024)).toFixed(2)) : 0;
         nextItem.status = 'completed';
         nextItem.completedAt = Date.now();
         nextItem.progress = 100;
         nextItem.speed = 0;
         nextItem.eta = 0;
         saveCompletedDownloadToHistory(nextItem);
+        try {
+          const durationSec = nextItem.addedAt ? Math.max(1, (nextItem.completedAt - nextItem.addedAt) / 1000) : 0;
+          const avgMBs = finishedSpeedMBs > 0
+            ? finishedSpeedMBs
+            : (durationSec > 0 && nextItem.size > 0 ? parseFloat((nextItem.size / (1024 * 1024 * durationSec)).toFixed(2)) : 0);
+          recordDownloadOutcome({
+            item: nextItem,
+            success: true,
+            usedTorbox: !!(nextItem.isTorbox || nextItem.torboxId || nextItem.torboxType),
+            speedMBs: avgMBs,
+            finalDirectUrl: nextItem.directUrl || ''
+          });
+        } catch (eLearnOk) {}
         if (config.telemetryEnabled !== false) {
           try {
             recordDownloadSuccess(nextItem);
@@ -1352,7 +1937,7 @@ async function processQueue() {
         clearTimeout(startTimeoutTimer);
         console.error(`[ERROR] Download falhou para "${nextItem.name}":`, err);
         const sKey = getItemServiceKey(nextItem);
-        const isTorboxAllowed = isTorboxEnabledForService(sKey);
+        const isTorboxAllowed = shouldUseTorboxForItem(nextItem, sKey);
         if (isTorboxAllowed && nextItem.useTorboxFallback && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           console.log(`[Stagnation Handler] Alternando "${nextItem.name}" para o Torbox após 10 min a 0 KB/s...`);
           nextItem.status = 'pending';
@@ -1363,8 +1948,76 @@ async function processQueue() {
           return;
         }
         if (nextItem.status !== 'paused') {
+          const errMsgStr = String((err && err.message) || '');
+          const isTorboxItem = !!(nextItem.torboxId || nextItem.torboxType || nextItem.isTorbox || nextItem.routingMode === 'torbox_nexus' || (nextItem.id && String(nextItem.id).startsWith('torbox_')));
+          const isTransientHttp5xx = /HTTP\s*5\d\d|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|ainda não disponibilizou/i.test(errMsgStr);
+          const isUserAbort = /cancelado|pausado/i.test(errMsgStr);
+
+          // Auto-retry inteligente para erros transitorios (ex: CDN Torbox retornando 500/502/503 durante finalizacao)
+          if (isTorboxItem && isTransientHttp5xx && !isUserAbort && (nextItem._torboxRetryCount || 0) < 4) {
+            nextItem._torboxRetryCount = (nextItem._torboxRetryCount || 0) + 1;
+            const retryDelayMs = nextItem._torboxRetryCount * 5000;
+            console.log(`[Torbox Auto-Retry] Erro transitorio ("${errMsgStr}") em "${nextItem.name}". Reagendando tentativa ${nextItem._torboxRetryCount}/4 em ${retryDelayMs / 1000}s...`);
+            nextItem.status = 'pending';
+            nextItem.error = null;
+            nextItem.isCloudProcessing = true;
+            nextItem.cloudMessage = `Aguardando servidor Torbox (tentativa ${nextItem._torboxRetryCount}/4)...`;
+            activeDownloads.delete(nextItem.id);
+            updateQueueUI();
+            setTimeout(() => { processQueue(); }, retryDelayMs);
+            return;
+          }
+
+          // Registra falha/limitacao no aprendizado adaptativo antes do failover (para rebaixar automaticamente espelhos lentos ou bloqueados)
+          if (!isUserAbort) {
+            try {
+              const isRateLimitErr = !!(err && (err.isTorboxDailyLimit || err.isTorboxHosterOffline)) || /429|limite\s+di[aá]rio|temporariamente\s+indispon[ií]vel/i.test(errMsgStr);
+              recordDownloadOutcome({
+                item: nextItem,
+                success: false,
+                usedTorbox: isTorboxItem,
+                isRateLimited: isRateLimitErr
+              });
+            } catch (eLearnFail) {}
+          }
+
+          // Failover automatico de espelhos (MultiUp.io): se o espelho atual falhar e houver espelhos alternativos validos, troca automaticamente para o proximo hoster!
+          if (!isUserAbort && Array.isArray(nextItem.alternateMirrors) && nextItem.alternateMirrors.length > 0) {
+            const nextMirrorUrl = nextItem.alternateMirrors.shift();
+            const newHostName = detectHosterNameFromUrl(nextMirrorUrl) || 'Mirror';
+            console.log(`[MultiUp Failover] Espelho falhou para "${nextItem.name}" (${errMsgStr}). Alternando automaticamente para ${newHostName}: ${nextMirrorUrl} (${nextItem.alternateMirrors.length} restantes)...`);
+            nextItem.url = nextMirrorUrl;
+            nextItem.sourceUrl = nextMirrorUrl;
+            nextItem.originalUrl = nextMirrorUrl;
+            nextItem.directUrl = nextMirrorUrl;
+            nextItem.downloadUrl = nextMirrorUrl;
+            nextItem.service = newHostName;
+            delete nextItem.torboxType;
+            delete nextItem.torboxId;
+            delete nextItem.torboxFileId;
+            delete nextItem.isZipDownload;
+            nextItem._torboxRetryCount = 0;
+            const nextSvcKey = getItemServiceKey({ url: nextMirrorUrl });
+            const nextUsesTorbox = isTorboxEnabledForService(nextSvcKey);
+            nextItem.isTorbox = nextUsesTorbox;
+            nextItem.routingMode = nextUsesTorbox ? 'torbox_nexus' : 'nexus_only';
+            nextItem.status = 'pending';
+            nextItem.error = null;
+            nextItem.isCloudProcessing = false;
+            nextItem.cloudMessage = `Alternando espelho para ${newHostName}...`;
+            activeDownloads.delete(nextItem.id);
+            scheduleTorboxPreSubmit(nextItem);
+            updateQueueUI();
+            setTimeout(() => { processQueue(); }, 1000);
+            return;
+          }
+
           nextItem.status = 'failed';
-          nextItem.error = err.message || 'Falha no download.';
+          nextItem.error = errMsgStr || 'Falha no download.';
+          nextItem.isCloudProcessing = false;
+          delete nextItem.cloudMessage;
+          delete nextItem.cloudProgress;
+          delete nextItem.cloudStatus;
           if (config.telemetryEnabled !== false) {
             try {
               recordDownloadFailure(nextItem, err);
@@ -1397,6 +2050,537 @@ async function processQueue() {
   }
 }
 
+// ==========================================
+// Pre-submissao em segundo plano no Torbox (envia e identifica nome/tamanho/pasta de TODOS os itens pendentes imediatamente, mesmo com os slots locais ocupados)
+// ==========================================
+const torboxPreSubmitQueue = [];
+let torboxPreSubmitRunning = 0;
+const MAX_TORBOX_PRESUBMIT_CONCURRENT = 2;
+
+function propagateResolvedGroupToPageSiblings(sourceItem, groupFolder) {
+  if (!sourceItem || !groupFolder || !sourceItem.originPageUrl) return;
+  const safeGroup = sanitizePathSegment(groupFolder);
+  if (!safeGroup) return;
+  downloadQueue.forEach(sib => {
+    if (!sib || sib.id === sourceItem.id) return;
+    if (sib.status !== 'pending' && sib.status !== 'downloading') return;
+    if (sib.originPageUrl !== sourceItem.originPageUrl) return;
+    if (sib.isPlaceholderName || isPlaceholderFilename(sib.name)) {
+      sib.folderName = safeGroup;
+      sib.relativePath = `${safeGroup}/${sanitizePathSegment(sib.name)}`;
+      sib.preserveRelativePath = true;
+    }
+  });
+}
+
+function applyTorboxMetadataToQueueItem(queueItem, newName, newSize) {
+  if (!queueItem) return false;
+  let changed = false;
+  const cleanNewName = newName ? sanitizePathSegment(String(newName).replace(/^.*[/\\]/, '').trim()) : '';
+  if (cleanNewName && !isPlaceholderFilename(cleanNewName) && (queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name))) {
+    queueItem.name = cleanNewName;
+    queueItem.isPlaceholderName = false;
+    const splitGrp = extractSplitBaseGroupName(cleanNewName);
+    if (splitGrp) {
+      queueItem.folderName = sanitizePathSegment(splitGrp);
+      queueItem.relativePath = `${queueItem.folderName}/${cleanNewName}`;
+      queueItem.preserveRelativePath = true;
+      propagateResolvedGroupToPageSiblings(queueItem, queueItem.folderName);
+    } else {
+      const cleanFolder = extractCleanShowName(cleanNewName);
+      const safeFolder = cleanFolder ? sanitizePathSegment(cleanFolder) : null;
+      queueItem.folderName = safeFolder;
+      queueItem.relativePath = safeFolder ? `${safeFolder}/${cleanNewName}` : cleanNewName;
+    }
+    try { recordFilenameResolved({ item: queueItem, resolvedName: cleanNewName, resolvedSize: newSize || queueItem.size || 0 }); } catch (eFn) {}
+    changed = true;
+  }
+  if (newSize && newSize > 0 && (!queueItem.size || queueItem.size === 0)) {
+    queueItem.size = newSize;
+    queueItem.sizeFormatted = formatBytes(newSize);
+    changed = true;
+  }
+  return changed;
+}
+
+function scheduleTorboxPreSubmit(queueItem) {
+  if (!queueItem || queueItem.status === 'completed' || queueItem.status === 'failed' || queueItem.status === 'paused') return;
+  if (!config.torboxApiKey || !config.torboxApiKey.trim()) return;
+  if (queueItem.torboxId && !queueItem.isPlaceholderName && !isPlaceholderFilename(queueItem.name)) return;
+  if (queueItem._torboxPreSubmitScheduled || queueItem._torboxPreSubmitPromise) return;
+
+  const sKey = getItemServiceKey(queueItem);
+  if (!shouldUseTorboxForItem(queueItem, sKey)) return;
+
+  const targetUrl = queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
+  if (!targetUrl || (!targetUrl.startsWith('http') && !targetUrl.startsWith('magnet:'))) return;
+  if (sKey === 'torbox' && queueItem.torboxId) return;
+
+  queueItem._torboxPreSubmitScheduled = true;
+  queueItem.isTorbox = true;
+  let resolvePromise;
+  queueItem._torboxPreSubmitPromise = new Promise(res => { resolvePromise = res; });
+
+  torboxPreSubmitQueue.push({ queueItem, targetUrl, resolvePromise });
+  pumpTorboxPreSubmitQueue();
+}
+
+function pumpTorboxPreSubmitQueue() {
+  while (torboxPreSubmitRunning < MAX_TORBOX_PRESUBMIT_CONCURRENT && torboxPreSubmitQueue.length > 0) {
+    const job = torboxPreSubmitQueue.shift();
+    if (!job || !job.queueItem) continue;
+    const { queueItem, targetUrl, resolvePromise } = job;
+
+    if (queueItem.status === 'completed' || queueItem.status === 'paused' || queueItem.status === 'failed' || queueItem.torboxId) {
+      queueItem._torboxPreSubmitScheduled = false;
+      resolvePromise();
+      continue;
+    }
+
+    torboxPreSubmitRunning++;
+    (async () => {
+      try {
+        console.log(`[Torbox Pre-Submit] Enviando e obtendo metadados no Torbox para "${queueItem.name}" (${targetUrl})...`);
+        if (queueItem.status === 'pending') {
+          queueItem.isCloudProcessing = true;
+          queueItem.cloudMessage = 'Enviando link para o Torbox...';
+          updateQueueUI();
+        }
+        const tbFiles = await scanTorboxLink(targetUrl, config.torboxApiKey);
+        if (tbFiles && tbFiles.length > 0 && (tbFiles[0].torboxId || tbFiles[0].directUrl)) {
+          const tbItem = tbFiles[0];
+          queueItem.torboxType = tbItem.torboxType || 'webdl';
+          queueItem.torboxId = tbItem.torboxId || 0;
+          queueItem.torboxFileId = tbItem.torboxFileId !== undefined ? tbItem.torboxFileId : 0;
+          queueItem.isZipDownload = !!(tbItem.isZipDownload || (tbItem.id && String(tbItem.id).endsWith('_zip')));
+          queueItem.isTorbox = true;
+          queueItem.isFinished = !!tbItem.isFinished;
+          queueItem.cloudProgress = tbItem.cloudProgress !== undefined ? tbItem.cloudProgress : (tbItem.isFinished ? 100 : 0);
+
+          applyTorboxMetadataToQueueItem(queueItem, tbItem.name, tbItem.size);
+
+          if (tbItem.isFinished) {
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            delete queueItem.cloudStatus;
+          } else {
+            queueItem.isCloudProcessing = true;
+            queueItem.cloudMessage = tbItem.cloudMessage || `Aguardando Torbox na nuvem (${queueItem.cloudProgress || 0}%)...`;
+          }
+          console.log(`[Torbox Pre-Submit] Metadados resolvidos: "${queueItem.name}" (ID: ${queueItem.torboxId}, Ready: ${queueItem.isFinished}, Size: ${queueItem.size || 0})`);
+          updateQueueUI();
+        }
+      } catch (err) {
+        console.warn(`[Torbox Pre-Submit] Aviso para "${queueItem.name}":`, err.message);
+        if (err && (err.isTorboxDailyLimit || err.isTorboxHosterOffline)) {
+          queueItem.isCloudProcessing = false;
+          delete queueItem.cloudMessage;
+          delete queueItem.cloudProgress;
+          delete queueItem.cloudStatus;
+          queueItem.status = 'failed';
+          queueItem.error = err.message;
+          updateQueueUI();
+        } else if (err && err.isTorboxActiveSlotLimit) {
+          queueItem.isCloudProcessing = true;
+          queueItem.cloudMessage = 'Aguardando vaga na fila do Torbox...';
+          updateQueueUI();
+        }
+      } finally {
+        queueItem._torboxPreSubmitScheduled = false;
+        delete queueItem._torboxPreSubmitPromise;
+        torboxPreSubmitRunning = Math.max(0, torboxPreSubmitRunning - 1);
+        resolvePromise();
+        pumpTorboxPreSubmitQueue();
+      }
+    })();
+  }
+}
+
+// Watchdog periodico da fila: garante que itens pendentes (incluindo downloads do Torbox recem-concluidos) iniciem automaticamente
+setInterval(() => {
+  try {
+    if (downloadQueue.some(item => item.status === 'pending')) {
+      downloadQueue.forEach(item => {
+        if (item.status === 'pending' && !item.torboxId) {
+          scheduleTorboxPreSubmit(item);
+        }
+      });
+      processQueue();
+    }
+  } catch (e) {}
+}, 15000);
+
+function isPlaceholderFilename(name) {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (/\.html?$/i.test(clean)) return true;
+  if (/^(?:download|arquivo|file|generic|hoster_download|free\s*download|click\s*here|send(?:\.cm|\.now)?|datanodes|filekeeper|1fichier|onefichier|rapidgator|megaup|turbo|torbox)(?:[._\-\s/].*)?$/i.test(clean)) {
+    // Excecao: se for um nome real que comeca com a palavra "Send" seguido de espaco + nome real com extensao valida (ex: "Send Help.zip"), nao e placeholder
+    if (!/^(?:send|file|download)\s+[a-z0-9].*\.(?:zip|rar|7z|iso|nsp|xci|pkg|mp4|mkv|avi|pdf|exe|msi|tar|gz|bin|\d{3,4})$/i.test(clean)) {
+      return true;
+    }
+  }
+  if (/\.bin$/i.test(clean)) return true;
+  // Exige extensao real de 2 a 5 caracteres alfanumericos (ignora falsas extensoes como ".now_cgyz9trgg6a3")
+  if (!/\.[a-z0-9]{2,5}$/i.test(clean)) return true;
+  return false;
+}
+
+function scan1FichierLink(urlStr) {
+  return new Promise((resolve) => {
+    const cleanInput = String(urlStr || '').trim().split('#')[0];
+    const codeMatch = cleanInput.match(/1fichier\.com\/\?([a-zA-Z0-9_-]{6,40})/i);
+    const f1Code = codeMatch ? codeMatch[1] : crypto.createHash('sha256').update(cleanInput).digest('hex').slice(0, 12);
+    // Remove "&af=..." ao consultar o HTML para evitar a pagina intermediaria de cookie AF do 1Fichier
+    const fetchUrl = codeMatch ? `https://1fichier.com/?${f1Code}` : cleanInput;
+    let resolvedName = '';
+    let resolvedSize = 0;
+
+    const buildResult = () => {
+      const finalName = resolvedName || `1Fichier_${f1Code}`;
+      const splitGrp = extractSplitBaseGroupName(finalName);
+      const folderName = splitGrp ? sanitizePathSegment(splitGrp) : (extractCleanShowName(finalName) || '1Fichier');
+      return [{
+        id: `1fichier_${f1Code}`,
+        fileId: f1Code,
+        numericId: f1Code,
+        name: finalName,
+        size: resolvedSize,
+        sizeFormatted: resolvedSize > 0 ? formatBytes(resolvedSize) : '',
+        folderName,
+        relativePath: `${folderName}/${finalName}`,
+        preserveRelativePath: !!splitGrp,
+        url: cleanInput,
+        sourceUrl: cleanInput,
+        originalUrl: cleanInput,
+        directUrl: cleanInput,
+        downloadUrl: cleanInput,
+        service: '1Fichier',
+        type: path.extname(finalName) || '.Arquivo',
+        isHttpDirect: true,
+        isPlaceholderName: isPlaceholderFilename(finalName)
+      }];
+    };
+
+    try {
+      const req = https.get(fetchUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        timeout: 6500
+      }, (res) => {
+        let html = '';
+        res.on('data', chunk => {
+          if (html.length < 48000) html += chunk.toString('utf8');
+        });
+        res.on('end', () => {
+          const tierNameM = html.match(/<span\s+class="tier-name">\s*([^<]+)\s*<\/span>/i) ||
+                            html.match(/(?:Filename|Nom du fichier)\s*<\/td>\s*<td[^>]*>\s*([^<]+)\s*<\/td>/i);
+          if (tierNameM && tierNameM[1]) {
+            resolvedName = sanitizePathSegment(tierNameM[1].trim());
+          }
+          const tierSizeM = html.match(/<span\s+class="tier-feat">\s*([\d.,]+)\s*([KMGT]?o|[KMGT]?B)\s*<\/span>/i) ||
+                            html.match(/(?:Size|Taille)\s*<\/td>\s*<td[^>]*>\s*([\d.,]+)\s*([KMGT]?o|[KMGT]?B)/i);
+          if (tierSizeM && tierSizeM[1] && tierSizeM[2]) {
+            const num = parseFloat(tierSizeM[1].replace(',', '.'));
+            const unit = tierSizeM[2].toUpperCase().replace('O', 'B');
+            const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+            if (!isNaN(num) && num > 0) resolvedSize = Math.round(num * mult);
+          }
+          resolve(buildResult());
+        });
+        res.on('error', () => resolve(buildResult()));
+      });
+      req.on('timeout', () => {
+        try { req.destroy(); } catch (e) {}
+        resolve(buildResult());
+      });
+      req.on('error', () => resolve(buildResult()));
+    } catch (e) {
+      resolve(buildResult());
+    }
+  });
+}
+
+function parseMultiUpUrlInfo(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  try {
+    const u = new URL(urlStr.trim());
+    const h = u.hostname.toLowerCase();
+    if (!h.includes('multiup.io') && !h.includes('multiup.org')) return null;
+    const m = u.pathname.match(/\/(?:(?:fr|en)\/)?(?:(mirror|download|project)\/)?([a-f0-9]{32})(?:\/([^/?#]+))?/i);
+    if (!m) return null;
+    const kind = (m[1] || 'mirror').toLowerCase();
+    const hash = m[2].toLowerCase();
+    let urlFileName = '';
+    if (m[3]) {
+      try { urlFileName = decodeURIComponent(m[3]).trim(); } catch (e) { urlFileName = m[3].trim(); }
+    }
+    return {
+      isMultiUp: true,
+      isProject: kind === 'project',
+      hash,
+      fileName: urlFileName ? sanitizePathSegment(urlFileName) : '',
+      mirrorUrl: `https://multiup.io/en/mirror/${hash}`
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function scoreMultiUpMirrorCandidate(mirror) {
+  const host = String(mirror.nameHost || mirror.url || '').toLowerCase();
+  const validityBonus = mirror.validity === 'valid' ? 1000 : (mirror.validity === 'unknown' ? 400 : 0);
+  let hostScore = 50;
+  if (host.includes('1fichier')) hostScore = 300;
+  else if (host.includes('pixeldrain')) hostScore = 290;
+  else if (host.includes('datanodes')) hostScore = 280;
+  else if (host.includes('gofile')) hostScore = 270;
+  else if (host.includes('vikingfile') || host.includes('vik1ngfile') || host.includes('vik1ngf1le')) hostScore = 260;
+  else if (host.includes('mediafire')) hostScore = 250;
+  else if (host.includes('mega.nz') || host.includes('mega.co.nz')) hostScore = 240;
+  else if (host.includes('megaup')) hostScore = 230;
+  else if (host.includes('filekeeper')) hostScore = 220;
+  else if (host.includes('send.now') || host.includes('send.cm')) hostScore = 210;
+  else if (host.includes('rapidgator') || host.includes('rg.to')) hostScore = 200;
+  else if (host.includes('fileditch') || host.includes('filester')) hostScore = 180;
+
+  const mirrorSvcKey = getItemServiceKey({ url: mirror.url || host });
+  const willUseTorbox = isTorboxEnabledForService(mirrorSvcKey);
+  const learnedBonus = getLearnedHosterScoreBonus(mirror.url || host, willUseTorbox);
+  return validityBonus + hostScore + learnedBonus;
+}
+
+function scanMultiUpLink(urlStr) {
+  return new Promise((resolve, reject) => {
+    const muInfo = parseMultiUpUrlInfo(urlStr);
+    if (!muInfo) {
+      return reject(new Error('URL do MultiUp inválida.'));
+    }
+
+    const req = https.get(muInfo.mirrorUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9'
+      },
+      timeout: 10000
+    }, (res) => {
+      let html = '';
+      res.on('data', chunk => {
+        if (html.length < 180000) html += chunk.toString('utf8');
+      });
+      res.on('end', () => {
+        let resolvedName = muInfo.fileName || '';
+        let resolvedSize = 0;
+
+        // Ex: <meta name="description" content="Mirror list HYAOI_NUP.part1.rar (9.00 GB) on gofile.io ...">
+        const descM = html.match(/<meta\s+name="description"\s+content="[^"]*?(?:Mirror\s+list|Liste\s+d'h[^"]*)\s+([^\s"]+)\s+\(([\d.,]+)\s*([KMGT]?B)\)/i);
+        if (descM) {
+          if (!resolvedName && descM[1]) resolvedName = sanitizePathSegment(descM[1].trim());
+          if (descM[2] && descM[3]) {
+            const num = parseFloat(descM[2].replace(',', '.'));
+            const unit = descM[3].toUpperCase();
+            const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+            if (!isNaN(num) && num > 0) resolvedSize = Math.round(num * mult);
+          }
+        }
+        if (!resolvedName) {
+          const titleM = html.match(/<title>\s*(?:Mirror\s+list|Liste\s+d'h[^<]*?)\s+(.+?)\s+-\s+/i);
+          if (titleM && titleM[1]) resolvedName = sanitizePathSegment(titleM[1].trim());
+        }
+        const finalName = resolvedName || `MultiUp_${muInfo.hash.slice(0, 10)}`;
+        const splitGrp = extractSplitBaseGroupName(finalName);
+        const folderName = splitGrp ? sanitizePathSegment(splitGrp) : (extractCleanShowName(finalName) || 'MultiUp');
+
+        // Extrai todas as tags <a ... class="... host ..." ...>
+        const mirrors = [];
+        const seenLinks = new Set();
+        const anchorRegex = /<a\b[^>]*\bclass="[^"]*\bhost\b[^"]*"[^>]*>/gi;
+        let aMatch;
+        while ((aMatch = anchorRegex.exec(html)) !== null) {
+          const tag = aMatch[0];
+          const linkM = tag.match(/\blink="(https?:\/\/[^"]+)"/i) || tag.match(/\bhref="(https?:\/\/[^"]+)"/i);
+          if (!linkM || !linkM[1]) continue;
+          const mUrl = linkM[1].trim();
+          if (mUrl.includes('/download-fast/') || seenLinks.has(mUrl)) continue;
+          seenLinks.add(mUrl);
+          const hostM = tag.match(/\bnameHost="([^"]+)"/i);
+          const valM = tag.match(/\bvalidity="([^"]+)"/i);
+          mirrors.push({
+            url: mUrl,
+            nameHost: hostM ? hostM[1].trim() : '',
+            validity: valM ? valM[1].trim().toLowerCase() : 'unknown'
+          });
+        }
+
+        const usableMirrors = mirrors.filter(m => m.validity !== 'invalid');
+        usableMirrors.forEach(m => {
+          try { learnHosterUrlSample(m.url, m.nameHost || '', { fromMirrorHub: true, confirmedHoster: true }); } catch (eM) {}
+        });
+        const pool = usableMirrors.length > 0 ? usableMirrors : mirrors;
+        pool.sort((a, b) => scoreMultiUpMirrorCandidate(b) - scoreMultiUpMirrorCandidate(a));
+
+        if (pool.length === 0) {
+          return reject(new Error('Nenhum espelho externo válido encontrado na página do MultiUp.'));
+        }
+
+        const primary = pool[0];
+        const alternates = pool.slice(1).map(m => m.url);
+        const primarySvcKey = getItemServiceKey({ url: primary.url });
+        const wantTb = shouldUseTorboxForItem({ url: primary.url, routingMode: isTorboxEnabledForService(primarySvcKey) ? 'torbox_nexus' : 'nexus_only' }, primarySvcKey);
+
+        console.log(`[MultiUp Scanner] Arquivo "${finalName}" (${formatBytes(resolvedSize)}) -> ${pool.length} espelhos válidos. Principal: ${primary.url} (+${alternates.length} backups)`);
+
+        resolve([{
+          id: `multiup_${muInfo.hash}`,
+          fileId: muInfo.hash,
+          numericId: muInfo.hash,
+          name: finalName,
+          size: resolvedSize,
+          sizeFormatted: resolvedSize > 0 ? formatBytes(resolvedSize) : '',
+          folderName,
+          relativePath: `${folderName}/${finalName}`,
+          preserveRelativePath: !!splitGrp,
+          url: primary.url,
+          sourceUrl: primary.url,
+          originalUrl: primary.url,
+          directUrl: primary.url,
+          downloadUrl: primary.url,
+          multiUpUrl: urlStr,
+          alternateMirrors: alternates,
+          service: detectHosterNameFromUrl(primary.url) || primary.nameHost || 'MultiUp',
+          routingMode: wantTb ? 'torbox_nexus' : 'nexus_only',
+          type: path.extname(finalName) || '.Arquivo',
+          isHttpDirect: true,
+          isPlaceholderName: isPlaceholderFilename(finalName)
+        }]);
+      });
+      res.on('error', err => reject(err));
+    });
+    req.on('timeout', () => {
+      try { req.destroy(); } catch (e) {}
+      reject(new Error('Tempo limite excedido ao consultar espelhos no MultiUp.io'));
+    });
+    req.on('error', err => reject(err));
+  });
+}
+
+function parseRapidgatorUrlInfo(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  try {
+    const u = new URL(urlStr.trim());
+    const h = u.hostname.toLowerCase();
+    if (!h.includes('rapidgator.') && h !== 'rg.to') return null;
+    const m = u.pathname.match(/\/(file|folder)\/([a-zA-Z0-9]{6,40})(?:\/([^/?#]+))?/i);
+    if (!m) return null;
+    const kind = m[1].toLowerCase();
+    const code = m[2].toLowerCase();
+    let rawFileName = '';
+    if (m[3]) {
+      try {
+        rawFileName = decodeURIComponent(m[3]);
+      } catch (eD) {
+        rawFileName = m[3];
+      }
+      rawFileName = rawFileName.replace(/\.html?$/i, '').trim();
+    }
+    return {
+      isRapidgator: true,
+      isFolder: kind === 'folder',
+      code,
+      fileName: rawFileName ? sanitizePathSegment(rawFileName) : '',
+      canonicalUrl: urlStr.trim().split('#')[0]
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function scanRapidgatorLink(urlStr) {
+  return new Promise((resolve) => {
+    const rgInfo = parseRapidgatorUrlInfo(urlStr);
+    const rgCode = (rgInfo && rgInfo.code) || crypto.createHash('sha256').update(String(urlStr)).digest('hex').slice(0, 12);
+    let resolvedName = (rgInfo && rgInfo.fileName) || '';
+    let resolvedSize = 0;
+
+    const buildResult = () => {
+      const finalName = resolvedName || `Rapidgator_${rgCode}`;
+      const splitGrp = extractSplitBaseGroupName(finalName);
+      const folderName = splitGrp ? sanitizePathSegment(splitGrp) : (extractCleanShowName(finalName) || 'Rapidgator');
+      return [{
+        id: `rapidgator_${rgCode}`,
+        fileId: rgCode,
+        numericId: rgCode,
+        name: finalName,
+        size: resolvedSize,
+        sizeFormatted: resolvedSize > 0 ? formatBytes(resolvedSize) : '',
+        folderName,
+        relativePath: `${folderName}/${finalName}`,
+        preserveRelativePath: !!splitGrp,
+        url: urlStr,
+        sourceUrl: urlStr,
+        originalUrl: urlStr,
+        directUrl: urlStr,
+        downloadUrl: urlStr,
+        service: 'Rapidgator',
+        type: path.extname(finalName) || '.Arquivo',
+        isHttpDirect: true,
+        isPlaceholderName: isPlaceholderFilename(finalName)
+      }];
+    };
+
+    try {
+      const req = https.get(urlStr, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        timeout: 6500
+      }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          req.destroy();
+          const redirectedInfo = parseRapidgatorUrlInfo(res.headers.location);
+          if (redirectedInfo && redirectedInfo.fileName && !resolvedName) {
+            resolvedName = redirectedInfo.fileName;
+          }
+          return resolve(buildResult());
+        }
+        let html = '';
+        res.on('data', chunk => {
+          if (html.length < 48000) html += chunk.toString('utf8');
+        });
+        res.on('end', () => {
+          if (!resolvedName) {
+            const titleM = html.match(/<title>\s*Download\s+file\s+([^<]+)<\/title>/i) ||
+                           html.match(/<meta\s+name="description"\s+content="Download\s+(.+?)\s+fast\s+and\s+secure"/i);
+            if (titleM && titleM[1]) {
+              resolvedName = sanitizePathSegment(titleM[1].replace(/\.html?$/i, '').trim());
+            }
+          }
+          const sizeM = html.match(/File\s+size:\s*<\/?[^>]*>\s*<strong>\s*([\d.,]+)\s*([KMGT]?B)\s*<\/strong>/i) ||
+                        html.match(/File\s+size:\s*<strong>\s*([\d.,]+)\s*([KMGT]?B)\s*<\/strong>/i);
+          if (sizeM && sizeM[1] && sizeM[2]) {
+            const num = parseFloat(sizeM[1].replace(',', '.'));
+            const unit = sizeM[2].toUpperCase();
+            const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+            if (!isNaN(num) && num > 0) resolvedSize = Math.round(num * mult);
+          }
+          resolve(buildResult());
+        });
+        res.on('error', () => resolve(buildResult()));
+      });
+      req.on('timeout', () => {
+        try { req.destroy(); } catch (e) {}
+        resolve(buildResult());
+      });
+      req.on('error', () => resolve(buildResult()));
+    } catch (e) {
+      resolve(buildResult());
+    }
+  });
+}
+
 function sanitizePathSegment(segment) {
   if (!segment || typeof segment !== 'string') return 'Download';
   let clean = segment.replace(/[\r\n\t]/g, ' ').replace(/[\\/:*?"<>|]/g, '_').trim();
@@ -1405,6 +2589,32 @@ function sanitizePathSegment(segment) {
     clean = clean.replace(/\./g, '_');
   }
   return clean || 'Download';
+}
+
+function extractSplitBaseGroupName(name) {
+  if (!name || typeof name !== 'string') return null;
+  const clean = name.trim();
+  let m = clean.match(/^(.+?)(?:\.(?:zip|7z|rar|tar|gz|bz2|xz|iso|bin|nsp|xci))?\.\d{3,4}$/i);
+  if (m && m[1] && m[1].trim().length >= 3) {
+    return m[1].replace(/\.(?:zip|7z|rar|tar|gz|bz2|xz)$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  m = clean.match(/^(.+?)\.part\d+\.(?:rar|zip|7z|exe)$/i);
+  if (m && m[1] && m[1].trim().length >= 3) {
+    return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  m = clean.match(/^(.+?)\.[rz]\d{2,3}$/i);
+  if (m && m[1] && m[1].trim().length >= 3) {
+    return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  m = clean.match(/^(.+?)_\d{1,3}\.pkg$/i);
+  if (m && m[1] && m[1].trim().length >= 3) {
+    return m[1].trim();
+  }
+  m = clean.match(/^(.+?)[\s._-]+(?:\(?\s*(?:part|parte|disc|cd)\s*\d+\s*\)?)\.[a-z0-9]{2,5}$/i);
+  if (m && m[1] && m[1].trim().length >= 3) {
+    return m[1].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return null;
 }
 
 function sanitizeLocalPath(relPath) {
@@ -1434,6 +2644,14 @@ function getSafeDownloadPath(baseDir, relativePath) {
 }
 
 function downloadMegaUpViaElectron(queueItem, abortController, localFilePath, resolve, reject) {
+  if (shouldUseTorboxForItem(queueItem, getItemServiceKey(queueItem))) {
+    return reject(new Error('Rota Torbox obrigatória ativa para este serviço: abertura direta do site bloqueada conforme suas configurações.'));
+  }
+  queueItem.isTorbox = false;
+  delete queueItem.torboxType;
+  delete queueItem.torboxId;
+  delete queueItem.torboxFileId;
+  updateQueueUI();
   let downloadStarted = false;
   let activeDownloadItem = null;
   let isCleanedUp = false;
@@ -1826,21 +3044,181 @@ function downloadMegaUpViaElectron(queueItem, abortController, localFilePath, re
   }, 1000);
 }
 
-function downloadDataNodesViaElectron(queueItem, abortController, localFilePath, resolve, reject) {
+const pendingBrowserHandoffs = new Map();
+
+function downloadViaExternalBrowserHandoff(queueItem, abortController, localFilePath, rawTargetUrl, targetHost, resolve, reject) {
+  if (shouldUseTorboxForItem(queueItem, getItemServiceKey(queueItem))) {
+    return reject(new Error('Rota Torbox obrigatória ativa para este serviço: abertura direta do site no navegador bloqueada conforme suas configurações.'));
+  }
+  let settled = false;
+  let handoffTimeout = null;
+
+  const cleanupHandoff = () => {
+    if (handoffTimeout) {
+      clearTimeout(handoffTimeout);
+      handoffTimeout = null;
+    }
+    pendingBrowserHandoffs.delete(queueItem.id);
+  };
+
+  const resolveHandoff = (payload) => {
+    if (settled) return;
+    settled = true;
+    cleanupHandoff();
+
+    console.log(`[External Browser Handoff] URL CDN recebida do navegador real para "${queueItem.name}":`, String(payload.directUrl).slice(0, 90));
+
+    queueItem.directUrl = payload.directUrl;
+    queueItem.downloadUrl = payload.directUrl;
+    if (payload.referrer) queueItem.referer = payload.referrer;
+    if (payload.cookieHeader) queueItem.cookieHeader = payload.cookieHeader;
+    if (payload.userAgent) {
+      queueItem.headers = {
+        ...(queueItem.headers || {}),
+        'User-Agent': payload.userAgent
+      };
+    }
+    if (payload.totalBytes && payload.totalBytes > 0) {
+      queueItem.size = payload.totalBytes;
+      queueItem.sizeFormatted = formatBytes(payload.totalBytes);
+    }
+
+    const safeName = payload.filename ? sanitizePathSegment(payload.filename) : '';
+    const curIsPlaceholder = !!queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name) || (queueItem.name || '').toLowerCase().endsWith('.html');
+
+    if (safeName && /\.[a-z0-9]{2,5}$/i.test(safeName) && !safeName.toLowerCase().endsWith('.html') && curIsPlaceholder) {
+      queueItem.name = safeName;
+      queueItem.isPlaceholderName = false;
+      const splitGrp = extractSplitBaseGroupName(safeName);
+      if (splitGrp) {
+        queueItem.folderName = sanitizePathSegment(splitGrp);
+        queueItem.relativePath = `${queueItem.folderName}/${safeName}`;
+        queueItem.preserveRelativePath = true;
+      } else if (queueItem.relativePath && (queueItem.relativePath.includes('/') || queueItem.relativePath.includes('\\'))) {
+        const relParts = queueItem.relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+        relParts[relParts.length - 1] = safeName;
+        queueItem.relativePath = relParts.join('/');
+      } else {
+        queueItem.relativePath = safeName;
+      }
+    }
+
+    queueItem._handoffResolved = true;
+    queueItem.needsBrowserFallback = false;
+    delete queueItem.cloudMessage;
+    updateQueueUI();
+
+    downloadBunkrFile(queueItem).then(resolve).catch(reject);
+  };
+
+  const failHandoff = (payload) => {
+    if (settled) return;
+    settled = true;
+    cleanupHandoff();
+    if (payload && payload.filename) {
+      const safeNm = sanitizePathSegment(String(payload.filename).replace(/\.\.\.$/, '').trim());
+      if (safeNm && safeNm.length >= 4 && (queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name))) {
+        queueItem.name = safeNm;
+        queueItem.isPlaceholderName = isPlaceholderFilename(safeNm);
+        const splitGrp = extractSplitBaseGroupName(safeNm);
+        if (splitGrp) {
+          queueItem.folderName = sanitizePathSegment(splitGrp);
+          queueItem.relativePath = `${queueItem.folderName}/${safeNm}`;
+        } else {
+          queueItem.relativePath = safeNm;
+        }
+      }
+    }
+    if (payload && payload.totalBytes && payload.totalBytes > 0 && (!queueItem.size || queueItem.size === 0)) {
+      queueItem.size = payload.totalBytes;
+      queueItem.sizeFormatted = formatBytes(payload.totalBytes);
+    }
+    delete queueItem.cloudMessage;
+    updateQueueUI();
+    reject(new Error((payload && payload.error) || 'Download direto bloqueado por limite gratuito do provedor.'));
+  };
+
+  pendingBrowserHandoffs.set(queueItem.id, {
+    id: queueItem.id,
+    targetUrl: rawTargetUrl,
+    host: targetHost,
+    name: queueItem.name,
+    createdAt: Date.now(),
+    resolveHandoff,
+    failHandoff
+  });
+
+  if (abortController && abortController.signal) {
+    abortController.signal.addEventListener('abort', () => {
+      if (settled) return;
+      settled = true;
+      cleanupHandoff();
+      delete queueItem.cloudMessage;
+      reject(new Error('Download cancelado'));
+    }, { once: true });
+  }
+
+  handoffTimeout = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    cleanupHandoff();
+    delete queueItem.cloudMessage;
+    reject(new Error('Tempo limite aguardando o inicio do download no navegador externo (5 min)'));
+  }, 300000);
+
+  queueItem.cloudMessage = `Aberto no seu navegador (${targetHost || 'web'}). Conclua a verificacao e clique em Download...`;
+  updateQueueUI();
+
+  console.log(`[External Browser Handoff] Abrindo ${rawTargetUrl} no navegador padrao do sistema (extensao conectada)...`);
+  shell.openExternal(rawTargetUrl).catch(err => {
+    if (settled) return;
+    settled = true;
+    cleanupHandoff();
+    delete queueItem.cloudMessage;
+    reject(new Error(`Nao foi possivel abrir o navegador padrao: ${err.message}`));
+  });
+}
+
+function downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, options = {}) {
+  if (shouldUseTorboxForItem(queueItem, getItemServiceKey(queueItem))) {
+    return reject(new Error('Rota Torbox obrigatória ativa para este serviço: abertura direta do site bloqueada conforme suas configurações.'));
+  }
+  queueItem.isTorbox = false;
+  delete queueItem.torboxType;
+  delete queueItem.torboxId;
+  delete queueItem.torboxFileId;
+  updateQueueUI();
+  const mode = options.mode || 'universal';
   let downloadStarted = false;
   let activeDownloadItem = null;
   let isCleanedUp = false;
   let pollChallengeInterval = null;
 
-  const { session } = require('electron');
-  const solverSession = session.fromPartition('persist:nexus_hoster_solver');
-  const cleanChromeUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-  try {
-    solverSession.setUserAgent(cleanChromeUA);
-  } catch (eUa) {}
+  let rawTargetUrl = options.targetUrl || queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
+  if (mode === 'datanodes' && !rawTargetUrl.startsWith('http')) {
+    rawTargetUrl = `https://datanodes.to/${(queueItem.id || '').replace(/^datanodes_/, '')}`;
+  }
+  if (!rawTargetUrl || !rawTargetUrl.startsWith('http')) {
+    return reject(new Error('URL invalida para abertura no navegador integrado'));
+  }
 
-  const BLOCKED_DOMAINS_SUBSTR = [
-    'youtube.com', 'googlevideo.com', 'ytimg.com', 'youtu.be',
+  let targetHost = '';
+  try {
+    targetHost = new URL(rawTargetUrl).hostname.toLowerCase();
+  } catch (eHost) {}
+
+  // Se a extensao do Nexus estiver conectada no navegador real (Chrome/Edge), abre no navegador padrao do usuario:
+  // evita loops de verificacao Cloudflare Turnstile do Electron embutido e captura o link CDN automaticamente via bridge.
+  const bridgeState = getBridgeActivity();
+  if (bridgeState && bridgeState.isConnected && !options.forceEmbeddedWindow) {
+    return downloadViaExternalBrowserHandoff(queueItem, abortController, localFilePath, rawTargetUrl, targetHost, resolve, reject);
+  }
+
+  const { session } = require('electron');
+  const partitionName = mode === 'datanodes' ? 'persist:nexus_datanodes_browser' : 'persist:nexus_universal_browser';
+  const solverSession = session.fromPartition(partitionName);
+
+  const BLOCKED_POPUP_DOMAINS = [
     'doubleclick.net', 'adservice.google', 'googleads',
     'adsterra', 'popads', 'exoclick', 'propellerads',
     'trafficjunky', 'bet365', 'onclickmega', 'coinhive',
@@ -1853,96 +3231,103 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
     'onclickpredictiv.com', 'wigetmedia.com', 'adk2x.com'
   ];
 
-  if (!solverSession.__hasNexusAdFilter) {
-    solverSession.__hasNexusAdFilter = true;
-    try {
-      solverSession.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
-        try {
-          const lowerUrl = details.url.toLowerCase();
-          if (BLOCKED_DOMAINS_SUBSTR.some(domain => lowerUrl.includes(domain))) {
-            return callback({ cancel: true });
-          }
-        } catch (err) {}
-        callback({ cancel: false });
-      });
-    } catch (eReq) {}
-  }
-
   try {
     solverSession.setPermissionRequestHandler((webContents, permission, callback) => {
       callback(false);
     });
   } catch (ePerm) {}
 
+  const logPrefix = mode === 'datanodes' ? '[DataNodes Browser Engine]' : '[Universal Browser Engine]';
+
   const win = new BrowserWindow({
-    width: 680,
-    height: 720,
+    width: 960,
+    height: 760,
     show: false,
-    title: 'Nexus Downloader - DataNodes',
-    autoHideMenuBar: true,
+    title: `Nexus Downloader - Aguardando Download (${targetHost || 'Navegador'})`,
+    autoHideMenuBar: false,
     webPreferences: {
       nodeIntegration: false,
-      contextIsolation: false,
-      sandbox: false,
+      contextIsolation: true,
+      sandbox: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
       backgroundThrottling: false,
-      partition: 'persist:nexus_hoster_solver'
+      partition: partitionName
     }
   });
 
-  win.webContents.setUserAgent(cleanChromeUA);
+  try {
+    const winMenu = Menu.buildFromTemplate([
+      {
+        label: 'Abrir no Navegador Padrao (Chrome/Edge)',
+        click: () => {
+          const curUrl = (!win.isDestroyed() && win.webContents.getURL()) || rawTargetUrl;
+          const handoffUrl = (curUrl && curUrl.startsWith('http')) ? curUrl : rawTargetUrl;
+          downloadStarted = true;
+          cleanup();
+          downloadViaExternalBrowserHandoff(queueItem, abortController, localFilePath, handoffUrl, targetHost, resolve, reject);
+        }
+      },
+      {
+        label: 'Recarregar Pagina',
+        click: () => {
+          if (!win.isDestroyed()) win.webContents.reload();
+        }
+      }
+    ]);
+    win.setMenu(winMenu);
+  } catch (eMenu) {}
 
-  win.webContents.on('did-start-navigation', () => {
-    win.webContents.executeJavaScript(`
-      try {
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        window.chrome = window.chrome || { runtime: {} };
-      } catch (e) {}
-    `).catch(() => {});
-  });
+  const revealWindow = (reasonMsg) => {
+    if (downloadStarted || win.isDestroyed()) return;
+    if (reasonMsg) {
+      queueItem.cloudMessage = reasonMsg;
+      updateQueueUI();
+    }
+    try {
+      win.setTitle(`Nexus Downloader - Conclua a verificacao ou clique em Download (${targetHost || 'Site'})`);
+    } catch (eTitle) {}
+    if (!win.isVisible()) {
+      console.log(`${logPrefix} Exibindo janela interativa para o usuario (${reasonMsg || targetHost})...`);
+      win.center();
+      win.show();
+      win.focus();
+    }
+  };
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     try {
+      const lower = String(url || '').toLowerCase();
+      if (!lower.startsWith('http')) return { action: 'deny' };
+      if (BLOCKED_POPUP_DOMAINS.some(d => lower.includes(d))) {
+        console.log(`${logPrefix} Bloqueado popup de anuncio:`, url.slice(0, 80));
+        return { action: 'deny' };
+      }
       const u = new URL(url);
       const host = u.hostname.toLowerCase();
-      if (host.includes('datanodes') || url.includes('/download') || url.includes('cdn') || url.includes('.rar') || url.includes('.zip') || url.includes('.mp4')) {
-        console.log('[DataNodes Electron Engine] Disparando download direto da URL capturada:', url.slice(0, 60));
-        win.webContents.downloadURL(url);
+      const baseRoot = targetHost.split('.').slice(-2).join('.');
+      const isSameRoot = baseRoot && host.endsWith(baseRoot);
+      const looksLikeDownload = /\.(zip|rar|7z|tar|gz|bz2|xz|mp4|mkv|avi|mov|webm|iso|pkg|nsp|xci|pdf|apk|dmg|deb|rpm|exe|msi|bin|\d{3})(?:[?#]|$)/i.test(u.pathname) ||
+        lower.includes('/download') || lower.includes('/dl/') || lower.includes('cdn') || lower.includes('storage');
+
+      if (isSameRoot || looksLikeDownload) {
+        console.log(`${logPrefix} Abrindo destino de download na mesma janela:`, url.slice(0, 90));
+        win.loadURL(url, { httpReferrer: win.webContents.getURL() || rawTargetUrl }).catch(() => {});
         return { action: 'deny' };
       }
     } catch (e) {}
-    console.log('[Security Shield] Bloqueada tentativa de popup externa:', url);
+    console.log(`${logPrefix} Bloqueada janela externa nao relacionada:`, String(url || '').slice(0, 80));
     return { action: 'deny' };
   });
 
   win.webContents.on('will-navigate', (event, targetUrl) => {
     try {
-      const lower = targetUrl.toLowerCase();
-      if (BLOCKED_DOMAINS_SUBSTR.some(domain => lower.includes(domain))) {
-        console.warn('[Security Shield] Redirecionamento nao autorizado cancelado:', targetUrl);
+      const lower = String(targetUrl || '').toLowerCase();
+      if (BLOCKED_POPUP_DOMAINS.some(d => lower.includes(d))) {
+        console.warn(`${logPrefix} Redirecionamento de anuncio cancelado:`, targetUrl.slice(0, 80));
         event.preventDefault();
       }
     } catch (e) {}
-  });
-
-  win.webContents.on('dom-ready', () => {
-    win.webContents.insertCSS(`
-      iframe:not([src*="cloudflare"]):not([src*="turnstile"]):not([id*="cf"]),
-      video,
-      audio,
-      embed,
-      object,
-      .ad, .ads, .advertisement, [id*="google_ads"], [id*="banner"], [class*="banner"],
-      div[style*="z-index: 2147483647"]:not([class*="cf"]):not([class*="turnstile"]) {
-        display: none !important;
-        visibility: hidden !important;
-        opacity: 0 !important;
-        pointer-events: none !important;
-        height: 0 !important;
-        width: 0 !important;
-      }
-    `).catch(() => {});
   });
 
   const cleanup = () => {
@@ -1960,30 +3345,75 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
 
     const detectedFilename = item.getFilename() || '';
     const lowerName = detectedFilename.toLowerCase();
-    const dangerousExts = ['.exe', '.bat', '.cmd', '.scr', '.vbs', '.js', '.wsf', '.msi', '.ps1', '.hta'];
-    if (dangerousExts.some(ext => lowerName.endsWith(ext))) {
-      const reqName = (queueItem.name || '').toLowerCase();
-      if (!reqName || !dangerousExts.some(ext => reqName.endsWith(ext))) {
-        console.warn('[Security Shield] Download executavel drive-by bloqueado:', detectedFilename);
-        event.preventDefault();
-        cleanup();
-        reject(new Error(`Download suspeito bloqueado por segurança: ${detectedFilename}`));
-        return;
-      }
+
+    // Ignora downloads acidentais de paginas HTML (ex: clicar em link que baixa .html)
+    const reqNameLower = (queueItem.name || '').toLowerCase();
+    if ((lowerName.endsWith('.html') || lowerName.endsWith('.htm')) && !reqNameLower.endsWith('.html') && !reqNameLower.endsWith('.htm')) {
+      console.warn(`${logPrefix} Ignorando download acidental de pagina HTML:`, detectedFilename);
+      event.preventDefault();
+      return;
+    }
+
+    // Protecao contra scripts/executaveis drive-by inesperados
+    const alwaysBlockedExts = ['.bat', '.cmd', '.scr', '.vbs', '.js', '.wsf', '.ps1', '.hta'];
+    const execExts = ['.exe', '.msi'];
+    const reqExt = path.extname(reqNameLower);
+    const reqHasNonExecExt = reqExt && !execExts.includes(reqExt) && !alwaysBlockedExts.includes(reqExt) && reqExt !== '.bin' && reqExt !== '.html';
+
+    if (alwaysBlockedExts.some(ext => lowerName.endsWith(ext)) && !alwaysBlockedExts.includes(reqExt)) {
+      console.warn(`${logPrefix} Download de script bloqueado por seguranca:`, detectedFilename);
+      event.preventDefault();
+      return;
+    }
+    if (execExts.some(ext => lowerName.endsWith(ext)) && reqHasNonExecExt) {
+      console.warn(`${logPrefix} Download executavel inesperado bloqueado (esperado ${reqExt}):`, detectedFilename);
+      event.preventDefault();
+      return;
     }
 
     downloadStarted = true;
     activeDownloadItem = item;
+    if (pollChallengeInterval) {
+      clearInterval(pollChallengeInterval);
+      pollChallengeInterval = null;
+    }
 
-    console.log('[DataNodes Electron Engine] will-download interceptado para:', item.getFilename(), `(${item.getTotalBytes()} bytes)`);
+    console.log(`${logPrefix} will-download interceptado: "${detectedFilename}" (${item.getTotalBytes()} bytes)`);
 
-    if (detectedFilename && detectedFilename.includes('.') && !detectedFilename.toLowerCase().endsWith('.html')) {
-      if (!queueItem.name || queueItem.name === 'download' || queueItem.name === 'arquivo' || queueItem.name.toLowerCase().endsWith('.html')) {
-        queueItem.name = detectedFilename;
+    // Atualiza nome real, extensao e caminho final de salvamento caso o nome inicial fosse generico ou sem extensao
+    let finalSavePath = localFilePath;
+    const safeDetectedName = detectedFilename ? sanitizePathSegment(detectedFilename) : '';
+    const curExt = path.extname(queueItem.name || '');
+    const curIsPlaceholder = !queueItem.name ||
+      /^(download|arquivo|file|generic|datanodes_|filekeeper_|sites?\s*gen)/i.test(queueItem.name) ||
+      reqNameLower.endsWith('.html') ||
+      reqNameLower.endsWith('.bin') ||
+      !curExt;
+
+    if (safeDetectedName && path.extname(safeDetectedName) && !safeDetectedName.toLowerCase().endsWith('.html')) {
+      if (curIsPlaceholder) {
+        queueItem.name = safeDetectedName;
+        if (queueItem.relativePath && (queueItem.relativePath.includes('/') || queueItem.relativePath.includes('\\'))) {
+          const relParts = queueItem.relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+          relParts[relParts.length - 1] = safeDetectedName;
+          queueItem.relativePath = relParts.join('/');
+        } else {
+          queueItem.relativePath = safeDetectedName;
+        }
+        finalSavePath = path.join(path.dirname(localFilePath), safeDetectedName);
       }
     }
 
-    item.setSavePath(localFilePath);
+    try {
+      const saveDir = path.dirname(finalSavePath);
+      if (!fs.existsSync(saveDir)) {
+        fs.mkdirSync(saveDir, { recursive: true });
+      }
+    } catch (eDir) {}
+
+    item.setSavePath(finalSavePath);
+    delete queueItem.cloudMessage;
+    updateQueueUI();
 
     if (!win.isDestroyed()) {
       try { win.hide(); } catch (e) {}
@@ -2018,20 +3448,21 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
 
     item.once('done', (evt, state) => {
       cleanup();
+      delete queueItem.cloudMessage;
       if (state === 'completed') {
         queueItem.progress = 100;
         queueItem.downloadedBytes = queueItem.size || item.getReceivedBytes();
         queueItem.speed = 0;
         queueItem.eta = 0;
-        console.log('[DataNodes Electron Engine] Download concluido com sucesso:', localFilePath);
+        console.log(`${logPrefix} Download concluido com sucesso:`, finalSavePath);
         updateQueueUI();
         resolve();
       } else {
-        console.warn('[DataNodes Electron Engine] Download finalizado com estado:', state);
+        console.warn(`${logPrefix} Download finalizado com estado:`, state);
         if (state === 'cancelled') {
           reject(new Error('Download cancelado'));
         } else {
-          reject(new Error(`Download DataNodes interrompido (${state})`));
+          reject(new Error(`Download interrompido pelo navegador (${state})`));
         }
       }
     });
@@ -2040,14 +3471,16 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
   solverSession.on('will-download', onWillDownload);
 
   win.on('closed', () => {
+    delete queueItem.cloudMessage;
     if (!downloadStarted && !isCleanedUp) {
       cleanup();
-      reject(new Error('Janela de download do DataNodes fechada antes do download iniciar'));
+      reject(new Error('Janela do navegador fechada antes do download iniciar'));
     }
   });
 
   if (abortController && abortController.signal) {
     abortController.signal.addEventListener('abort', () => {
+      delete queueItem.cloudMessage;
       cleanup();
       if (activeDownloadItem) {
         try { activeDownloadItem.cancel(); } catch (e) {}
@@ -2056,16 +3489,19 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
     });
   }
 
-  let rawTargetUrl = queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
-  if (!rawTargetUrl.startsWith('http')) rawTargetUrl = `https://datanodes.to/${(queueItem.id || '').replace(/^datanodes_/, '')}`;
+  console.log(`${logPrefix} Carregando URL no navegador integrado:`, rawTargetUrl.slice(0, 90));
+  queueItem.cloudMessage = 'Carregando pagina de download no navegador integrado...';
+  updateQueueUI();
 
-  console.log('[DataNodes Electron Engine] Carregando URL inicial no Chromium:', rawTargetUrl.slice(0, 70));
-  win.loadURL(rawTargetUrl, { httpReferrer: 'https://datanodes.to/' }).catch(e => {
-    console.warn('[DataNodes Electron Engine] Erro ao carregar URL inicial:', e.message);
+  const loadOpts = mode === 'datanodes' ? { httpReferrer: 'https://datanodes.to/' } : {};
+  win.loadURL(rawTargetUrl, loadOpts).catch(e => {
+    if (!downloadStarted) {
+      console.warn(`${logPrefix} Aviso ao carregar URL inicial:`, e.message);
+    }
   });
 
   let clickedStep1 = false;
-  let clickedStep2 = false;
+  let lastAutoClickAt = 0;
   let isTickRunning = false;
   const startTime = Date.now();
 
@@ -2074,83 +3510,144 @@ function downloadDataNodesViaElectron(queueItem, abortController, localFilePath,
     isTickRunning = true;
 
     try {
+      const elapsed = Date.now() - startTime;
       const pageInfo = await win.webContents.executeJavaScript(`
         (() => {
+          const title = (document.title || '').toLowerCase();
+          const bodyText = (document.body ? document.body.innerText : '').slice(0, 2000).toLowerCase();
           const btnStep1 = document.getElementById('method_free') || document.querySelector('button[name="method_free"]');
-          const btnDownload = document.getElementById('downloadbtn') || document.querySelector('button.btn-download, a.btn-download, input[name="download2"]');
           const dlCountdown = document.querySelector('download-countdown');
-          const cfTurnstile = document.querySelector('.cf-turnstile, iframe[src*="cloudflare"], iframe[src*="turnstile"]');
+          const cfTurnstile = document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"], .g-recaptcha, .h-captcha');
+          const isChallengePage = !!cfTurnstile || title.includes('just a moment') || title.includes('um momento') || title.includes('attention required') || bodyText.includes('verify you are human') || bodyText.includes('verifique se voce e humano');
+
+          const isVisible = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0' && el.offsetParent !== null;
+          };
+
+          // Verifica se Turnstile tem token preenchido (quando presente)
+          const turnstileInput = document.querySelector('input[name="cf-turnstile-response"]');
+          const turnstilePending = !!cfTurnstile && (!turnstileInput || !turnstileInput.value || turnstileInput.value.trim().length === 0);
+
+          // Procura botao final real de download no DataNodes (inclusive dentro de download-countdown)
+          let readyDownloadBtn = false;
+          const candidates = Array.from(document.querySelectorAll('#downloadbtn, a.btn-download, button.btn-download, input[name="download2"], download-countdown button, download-countdown a'));
+          for (const el of candidates) {
+            const txt = (el.innerText || el.value || '').trim().toLowerCase();
+            const isDisabled = el.disabled || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true';
+            if (!isDisabled && isVisible(el) && (el.id === 'downloadbtn' || txt.includes('download') || txt.includes('continue'))) {
+              if (!txt.includes('premium') && !txt.includes('upgrade') && !txt.includes('register') && !txt.includes('login')) {
+                readyDownloadBtn = true;
+                break;
+              }
+            }
+          }
+
           return {
+            url: window.location.href,
             hasStep1: !!btnStep1,
-            step1Disabled: btnStep1 ? btnStep1.disabled : false,
-            hasStep2: !!btnDownload || !!dlCountdown,
-            btnDownloadDisabled: btnDownload ? (btnDownload.disabled || btnDownload.getAttribute('disabled') !== null) : false,
-            hasCaptcha: !!cfTurnstile
+            step1Ready: !!(btnStep1 && !btnStep1.disabled && isVisible(btnStep1)),
+            hasCountdownComp: !!dlCountdown,
+            isChallengePage,
+            turnstilePending,
+            readyDownloadBtn,
+            isSendQuotaBlocked: bodyText.includes("bigger than what's left") || bodyText.includes('bigger than what’s left') || (bodyText.includes('left of your') && bodyText.includes('last 24 hours')),
+            detectedQuotaTitle: (document.title || '').replace(/\s*[-|]\s*send\.(?:now|cm).*$/i, '').replace(/^download\s+/i, '').trim()
           };
         })()
       `).catch(() => null);
 
-      if (pageInfo) {
-        // Step 1: Clique automático no botão Free Download
-        if (pageInfo.hasStep1 && !clickedStep1) {
-          console.log('[DataNodes Electron Engine] Step 1 detectado. Disparando clique em Free Download...');
-          clickedStep1 = true;
-          await win.webContents.executeJavaScript(`
-            (() => {
-              const btn = document.getElementById('method_free') || document.querySelector('button[name="method_free"]');
-              if (btn) {
-                btn.disabled = false;
-                btn.click();
-              }
-            })()
-          `).catch(() => {});
+      if (pageInfo && pageInfo.isSendQuotaBlocked) {
+        if (pageInfo.detectedQuotaTitle && !/^(this file is bigger|send\.now|send\.cm|download)/i.test(pageInfo.detectedQuotaTitle) && (queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name))) {
+          queueItem.name = sanitizePathSegment(pageInfo.detectedQuotaTitle);
+          queueItem.isPlaceholderName = isPlaceholderFilename(queueItem.name);
         }
+        clearInterval(pollChallengeInterval);
+        delete queueItem.cloudMessage;
+        cleanup();
+        updateQueueUI();
+        return reject(new Error('Limite gratuito de 10 GB/24h do Send.now atingido neste IP. Ative o Send no Torbox em Ajustes para baixar pelo Torbox.'));
+      }
 
-        // Step 2: Se tiver captcha pendente por mais de 10s, exibe a janela
-        if (pageInfo.hasCaptcha && Date.now() - startTime > 10000) {
-          if (!win.isDestroyed() && !win.isVisible()) {
-            console.log('[DataNodes Electron Engine] Exibindo janela para resolução de Turnstile/Captcha...');
-            win.center();
-            win.show();
-            win.focus();
+      if (pageInfo) {
+        if (mode === 'datanodes') {
+          // Step 1: Aguarda o proprio script da pagina habilitar #method_free (nao forca botao desabilitado para nao disparar anti-bot)
+          if (pageInfo.hasStep1 && pageInfo.step1Ready && !clickedStep1) {
+            console.log(`${logPrefix} Step 1 pronto (#method_free habilitado). Disparando clique...`);
+            clickedStep1 = true;
+            await win.webContents.executeJavaScript(`
+              (() => {
+                const btn = document.getElementById('method_free') || document.querySelector('button[name="method_free"]');
+                if (btn && !btn.disabled) btn.click();
+              })()
+            `).catch(() => {});
+          }
+
+          // Step 2 ou Captcha: exibe a janela imediatamente para o usuario completar Turnstile / clicar em Download
+          if (pageInfo.hasCountdownComp || pageInfo.isChallengePage || elapsed > 10000) {
+            revealWindow('Conclua a verificacao ou clique em Download na janela aberta (DataNodes)');
+          }
+
+          // Se Turnstile ja estiver concluido e houver botao final pronto, tenta acionar o download automaticamente
+          if (pageInfo.hasCountdownComp && pageInfo.readyDownloadBtn && !pageInfo.turnstilePending && (Date.now() - lastAutoClickAt > 4000)) {
+            lastAutoClickAt = Date.now();
+            console.log(`${logPrefix} Botao final habilitado apos verificacao. Acionando download...`);
+            await win.webContents.executeJavaScript(`
+              (() => {
+                const isVisible = (el) => {
+                  if (!el) return false;
+                  const st = window.getComputedStyle(el);
+                  return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0' && el.offsetParent !== null;
+                };
+                const candidates = Array.from(document.querySelectorAll('#downloadbtn, a.btn-download, button.btn-download, input[name="download2"], download-countdown button, download-countdown a'));
+                for (const el of candidates) {
+                  const txt = (el.innerText || el.value || '').trim().toLowerCase();
+                  const isDisabled = el.disabled || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true';
+                  if (!isDisabled && isVisible(el) && (el.id === 'downloadbtn' || txt.includes('download') || txt.includes('continue'))) {
+                    if (!txt.includes('premium') && !txt.includes('upgrade') && !txt.includes('register') && !txt.includes('login')) {
+                      el.click();
+                      return true;
+                    }
+                  }
+                }
+                return false;
+              })()
+            `).catch(() => {});
+          }
+        } else {
+          // Modo Universal para qualquer site sem scraper dedicado:
+          // Se detectar verificacao/captcha ou se passar 4s sem iniciar download automatico, exibe a janela para o usuario clicar em Download
+          if (pageInfo.isChallengePage || elapsed >= 4000) {
+            revealWindow(`Clique no botao Download na janela aberta (${targetHost || 'site'})`);
           }
         }
-
-        // Step 2: Clique no botão final de download
-        if (pageInfo.hasStep2 && !pageInfo.btnDownloadDisabled && !clickedStep2) {
-          console.log('[DataNodes Electron Engine] Botão final habilitado. Disparando download...');
-          clickedStep2 = true;
-          await win.webContents.executeJavaScript(`
-            (() => {
-              const btn = document.getElementById('downloadbtn') || document.querySelector('button.btn-download, a.btn-download, input[name="download2"]');
-              if (btn) {
-                if (btn.href && btn.href.startsWith('http')) {
-                  window.location.href = btn.href;
-                } else {
-                  btn.click();
-                }
-              }
-            })()
-          `).catch(() => {});
-        }
+      } else if (elapsed >= 5000) {
+        revealWindow(`Clique no botao Download na janela aberta (${targetHost || 'site'})`);
       }
 
-      if (Date.now() - startTime > 180000) {
+      if (elapsed > 300000) {
         clearInterval(pollChallengeInterval);
+        delete queueItem.cloudMessage;
         cleanup();
-        reject(new Error('Tempo limite excedido no DataNodes (180s)'));
+        reject(new Error(`Tempo limite excedido aguardando inicio do download no navegador (5 min)`));
       }
     } catch (e) {
-      console.warn('[DataNodes Electron Engine] Erro no tick:', e.message);
+      console.warn(`${logPrefix} Erro no monitoramento:`, e.message);
     } finally {
       isTickRunning = false;
     }
   }, 1000);
 }
 
+function downloadDataNodesViaElectron(queueItem, abortController, localFilePath, resolve, reject) {
+  return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'datanodes' });
+}
+
 function downloadBunkrFile(queueItem) {
   return new Promise(async (resolve, reject) => {
     let isAborted = false;
+    queueItem._triedBrowserFallback = false;
     const abortController = new AbortController();
     let currentReqs = [];
     let progressInterval = null;
@@ -2187,11 +3684,148 @@ function downloadBunkrFile(queueItem) {
         cleanupAndAbort();
         return reject(new Error('Download pausado/cancelado pelo usuário'));
       }
+
+      // Se a pre-submissao em segundo plano ao Torbox ja esta em andamento, aguarda sua conclusao (evita duplicar chamadas a API)
+      if (queueItem._torboxPreSubmitPromise) {
+        try {
+          await queueItem._torboxPreSubmitPromise;
+        } catch (ePre) {}
+        if (queueItem.status === 'failed' && queueItem.error) {
+          return reject(new Error(queueItem.error));
+        }
+        if (queueItem.relativePath) {
+          localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+          const preDir = path.dirname(localFilePath);
+          if (!fs.existsSync(preDir)) fs.mkdirSync(preDir, { recursive: true });
+        }
+      }
+
       let directUrl = '';
       let referer = 'https://bunkr.cr/';
       let cookieHeader = '';
 
-      if ((queueItem.id && queueItem.id.startsWith('terabox_')) || queueItem.service === 'terabox' || isTeraBoxUrl(queueItem.url || queueItem.sourceUrl || queueItem.downloadUrl)) {
+      if (queueItem._handoffResolved && queueItem.directUrl && String(queueItem.directUrl).startsWith('http')) {
+        directUrl = queueItem.directUrl;
+        referer = queueItem.referer || '';
+        cookieHeader = queueItem.cookieHeader || '';
+        queueItem._handoffResolved = false;
+        console.log(`[External Browser Handoff] Usando URL direta capturada pelo navegador para "${queueItem.name}"...`);
+      } else if (
+        shouldUseTorboxForItem(queueItem, getItemServiceKey(queueItem)) &&
+        config.torboxApiKey && config.torboxApiKey.trim().length > 0 &&
+        !(queueItem.id && String(queueItem.id).startsWith('torbox_')) &&
+        !queueItem.torboxType
+      ) {
+        const tbTargetUrl = queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
+        if (tbTargetUrl && (tbTargetUrl.startsWith('http') || tbTargetUrl.startsWith('magnet:'))) {
+          try {
+            console.log(`[Extension Routing: Torbox -> Nexus] Enviando "${queueItem.name}" para o Torbox antes do download local: ${tbTargetUrl}`);
+            queueItem.cloudMessage = 'Enviando link para o Torbox...';
+            queueItem.isCloudProcessing = true;
+            updateQueueUI();
+
+            const tbFiles = await scanTorboxLink(tbTargetUrl, config.torboxApiKey);
+            if (tbFiles && tbFiles.length > 0 && (tbFiles[0].directUrl || tbFiles[0].torboxId)) {
+              const tbItem = tbFiles[0];
+              const tbType = tbItem.torboxType || 'webdl';
+              const tbId = tbItem.torboxId || 0;
+              const tbFileId = tbItem.torboxFileId !== undefined ? tbItem.torboxFileId : 0;
+              const isZip = tbItem.isZipDownload || (tbItem.id && String(tbItem.id).endsWith('_zip'));
+              queueItem.torboxType = tbType;
+              queueItem.torboxId = tbId;
+              queueItem.torboxFileId = tbFileId;
+              queueItem.isTorbox = true;
+
+              const applyResolvedTorboxMeta = (newName, newSize) => {
+                const cleanNewName = newName ? sanitizePathSegment(String(newName).replace(/^.*[/\\]/, '').trim()) : '';
+                if (cleanNewName && !isPlaceholderFilename(cleanNewName) && (queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name))) {
+                  queueItem.name = cleanNewName;
+                  queueItem.isPlaceholderName = false;
+                  const splitGrp = extractSplitBaseGroupName(queueItem.name);
+                  if (splitGrp) {
+                    queueItem.folderName = sanitizePathSegment(splitGrp);
+                    queueItem.relativePath = `${queueItem.folderName}/${queueItem.name}`;
+                    queueItem.preserveRelativePath = true;
+                  } else {
+                    const cleanFolder = extractCleanShowName(queueItem.name);
+                    const safeFolder = cleanFolder ? sanitizePathSegment(cleanFolder) : null;
+                    queueItem.folderName = safeFolder;
+                    queueItem.relativePath = safeFolder ? `${safeFolder}/${queueItem.name}` : queueItem.name;
+                  }
+                  localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                  const updDir = path.dirname(localFilePath);
+                  if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                }
+                if (newSize && newSize > 0 && (!queueItem.size || queueItem.size === 0)) {
+                  queueItem.size = newSize;
+                  queueItem.sizeFormatted = formatBytes(newSize);
+                }
+              };
+              applyResolvedTorboxMeta(tbItem.name, tbItem.size);
+              updateQueueUI();
+
+              const tbInfo = await resolveTorboxDirectUrl(
+                tbItem.fileId || tbItem.id,
+                config.torboxApiKey,
+                tbType,
+                tbId,
+                tbFileId,
+                (statusMsg, percent, liveMeta) => {
+                  if (liveMeta) applyResolvedTorboxMeta(liveMeta.name, liveMeta.size);
+                  queueItem.cloudProgress = percent;
+                  queueItem.cloudMessage = statusMsg;
+                  if (percent >= 100) {
+                    queueItem.isCloudProcessing = false;
+                    queueItem.isFinished = true;
+                    delete queueItem.cloudMessage;
+                    delete queueItem.cloudStatus;
+                  }
+                  updateQueueUI();
+                },
+                isZip,
+                abortController.signal
+              );
+              if (tbInfo && tbInfo.directUrl) {
+                applyResolvedTorboxMeta(tbInfo.resolvedName, tbInfo.resolvedSize);
+                directUrl = tbInfo.directUrl;
+                referer = tbInfo.referer || 'https://torbox.app/';
+                queueItem.isCloudProcessing = false;
+                queueItem.isFinished = true;
+                queueItem.cloudProgress = 100;
+                delete queueItem.cloudMessage;
+                delete queueItem.cloudStatus;
+                updateQueueUI();
+              }
+            }
+            if (!directUrl) {
+              throw new Error('O Torbox não retornou um link CDN pronto para este arquivo. Download direto no hoster bloqueado pelas suas configurações.');
+            }
+          } catch (tbRouteErr) {
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            updateQueueUI();
+            if (tbRouteErr && tbRouteErr.message && /cancelado|pausado/i.test(tbRouteErr.message)) {
+              throw tbRouteErr;
+            }
+            if (tbRouteErr && (tbRouteErr.isTorboxDailyLimit || tbRouteErr.isTorboxHosterOffline)) {
+              console.warn(`[Extension Routing: Torbox -> Nexus] ${tbRouteErr.message}`);
+              throw tbRouteErr;
+            }
+            if (tbRouteErr && tbRouteErr.isTorboxActiveSlotLimit) {
+              console.log(`[Extension Routing: Torbox -> Nexus] ${tbRouteErr.message} — reagendando na fila Torbox...`);
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${tbRouteErr.message})`);
+            }
+            console.warn(`[Extension Routing: Torbox -> Nexus] Torbox falhou para "${queueItem.name}" (${tbRouteErr.message}). Fallback direto bloqueado por regra.`);
+            throw tbRouteErr;
+          }
+        } else {
+          throw new Error('URL de origem inválida para envio obrigatório ao Torbox. Download direto bloqueado.');
+        }
+      }
+
+      if (directUrl) {
+        // URL direta ja resolvida pelo Handoff ou pelo Roteamento Torbox -> Nexus da extensao
+      } else if ((queueItem.id && queueItem.id.startsWith('terabox_')) || queueItem.service === 'terabox' || isTeraBoxUrl(queueItem.url || queueItem.sourceUrl || queueItem.downloadUrl)) {
         console.log(`[TeraBox Worker] Resolvendo link direto de alta velocidade para "${queueItem.name}"...`);
         const tbUrl = queueItem.teraboxUrl || queueItem.sourceUrl || queueItem.url || queueItem.originalUrl;
         const tbFsId = queueItem.teraboxFsId || queueItem.numericId;
@@ -2241,9 +3875,7 @@ function downloadBunkrFile(queueItem) {
         cookieHeader = odInfo.cookie || queueItem.oneDriveCookie || '';
       } else if (queueItem.id && (queueItem.id.startsWith('torbox_') || queueItem.torboxType)) {
         const underlyingService = getItemServiceKey(queueItem);
-        const canUseTorbox = (underlyingService === 'torbox')
-          ? (config.torboxEnabled && !!config.torboxApiKey && !!(config.torboxForServices && config.torboxForServices.torbox))
-          : isTorboxEnabledForService(underlyingService);
+        const canUseTorbox = shouldUseTorboxForItem(queueItem, underlyingService);
 
         if (!canUseTorbox) {
           console.log(`[Torbox Guard] Integração Torbox para serviço "${underlyingService}" está DESLIGADA. Forçando resolução 100% NATIVA fora do Torbox para "${queueItem.name}"...`);
@@ -2253,6 +3885,7 @@ function downloadBunkrFile(queueItem) {
           delete queueItem.cloudMessage;
           delete queueItem.cloudProgress;
           delete queueItem.cloudStatus;
+          queueItem.isCloudProcessing = false;
 
           if (underlyingService === 'bunkr') {
             console.log(`[Bunkr Worker] Resolvendo URL direta e cookies para "${queueItem.name}" nativamente pelo Nexus...`);
@@ -2322,6 +3955,10 @@ function downloadBunkrFile(queueItem) {
             const turboInfo = await resolveTurboDirectUrl(queueItem.turboFileId);
             directUrl = turboInfo ? turboInfo.directUrl : (queueItem.url || directUrl);
             referer = 'https://turbo.cr/';
+          } else if (underlyingService === 'datanodes') {
+            return downloadDataNodesViaElectron(queueItem, abortController, localFilePath, resolve, reject);
+          } else if (underlyingService === 'megaup') {
+            return downloadMegaUpViaElectron(queueItem, abortController, localFilePath, resolve, reject);
           } else if (underlyingService === 'torbox') {
             throw new Error('A integração com o Torbox está DESLIGADA nas configurações. Ative a integração para baixar Torrents/Magnets.');
           } else {
@@ -2335,6 +3972,10 @@ function downloadBunkrFile(queueItem) {
           const tbFileId = queueItem.torboxFileId !== undefined ? queueItem.torboxFileId : 0;
 
           const isZip = queueItem.isZipDownload || (queueItem.id && String(queueItem.id).endsWith('_zip'));
+          queueItem.isCloudProcessing = true;
+          queueItem.cloudMessage = queueItem.cloudMessage || 'Verificando status na nuvem do Torbox...';
+          updateQueueUI();
+
           try {
             const tbInfo = await resolveTorboxDirectUrl(
               queueItem.fileId || queueItem.id,
@@ -2342,26 +3983,53 @@ function downloadBunkrFile(queueItem) {
               tbType,
               tbId,
               tbFileId,
-              (statusMsg, percent) => {
+              (statusMsg, percent, liveMeta) => {
+                if (liveMeta && applyTorboxMetadataToQueueItem(queueItem, liveMeta.name, liveMeta.size)) {
+                  localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                  const updDir = path.dirname(localFilePath);
+                  if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                }
                 queueItem.cloudProgress = percent;
                 queueItem.cloudMessage = statusMsg;
+                if (percent >= 100) {
+                  queueItem.isCloudProcessing = false;
+                  queueItem.isFinished = true;
+                  delete queueItem.cloudMessage;
+                  delete queueItem.cloudStatus;
+                }
                 updateQueueUI();
               },
-              isZip
+              isZip,
+              abortController.signal
             );
             if (tbInfo && tbInfo.directUrl) {
+              if (applyTorboxMetadataToQueueItem(queueItem, tbInfo.resolvedName, tbInfo.resolvedSize)) {
+                localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                const updDir = path.dirname(localFilePath);
+                if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+              }
               directUrl = tbInfo.directUrl;
               referer = tbInfo.referer || 'https://torbox.app/';
+              queueItem.isCloudProcessing = false;
+              queueItem.isFinished = true;
+              queueItem.cloudProgress = 100;
+              delete queueItem.cloudMessage;
+              delete queueItem.cloudStatus;
+              updateQueueUI();
             }
           } catch (e) {
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            updateQueueUI();
             console.warn(`[Torbox Worker] Resolução primária falhou para "${queueItem.name}":`, e.message);
+            if (e.message && (e.message.includes('falhou nos servidores do Torbox') || e.message.includes('Download cancelado') || e.message.includes('tempo limite'))) {
+              throw e;
+            }
           }
 
-          // Fallback 100% infalível: Se a resolução CDN não retornou URL, usa o link direto assinado do Torbox
+          // NUNCA faz fallback para redirect=true (causa HTTP 500 se o CDN nao liberou); falha limpa ativa o Torbox Auto-Retry
           if (!directUrl) {
-            directUrl = queueItem.torboxDownloadUrl || queueItem.directUrl || queueItem.downloadUrl || `https://api.torbox.app/v1/api/torrents/requestdl?token=${encodeURIComponent(config.torboxApiKey)}&torrent_id=${tbId}&file_id=${tbFileId}&redirect=true`;
-            referer = 'https://torbox.app/';
-            console.log(`[Torbox Worker] Usando link direto assinado do Torbox para "${queueItem.name}"`);
+            throw new Error(`Torbox ainda não disponibilizou o link direto de "${queueItem.name}".`);
           }
         }
       } else if (queueItem.id && queueItem.id.startsWith('drime_')) {
@@ -2389,7 +4057,7 @@ function downloadBunkrFile(queueItem) {
       } else if (queueItem.id && (queueItem.id.startsWith('pixeldrain_') || (queueItem.downloadUrl && queueItem.downloadUrl.includes('pixeldrain.com')))) {
         console.log(`[PixelDrain Worker] Preparando download para "${queueItem.name}"...`);
         const targetPageUrl = queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || (queueItem.fileId ? `https://pixeldrain.com/u/${queueItem.fileId}` : '');
-        const useTorbox = isTorboxEnabledForService('pixeldrain');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'pixeldrain');
         
         if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           try {
@@ -2414,9 +4082,16 @@ function downloadBunkrFile(queueItem) {
               );
               directUrl = tbInfo.directUrl;
               referer = tbInfo.referer || 'https://torbox.app/';
+              queueItem.isTorbox = true;
             }
           } catch (e) {
-            console.warn('[PixelDrain Worker] Torbox falhou, tentando resolução nativa:', e.message);
+            if (e && e.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+            }
+            throw e;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para PixelDrain: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
 
@@ -2428,7 +4103,7 @@ function downloadBunkrFile(queueItem) {
       } else if (queueItem.id && (queueItem.id.startsWith('vik1ng_') || isVikingFileUrl(queueItem.url))) {
         console.log(`[Vik1ngFile Worker] Resolvendo URL direta de alta velocidade para "${queueItem.name}"...`);
         const targetPageUrl = queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
-        const useTorbox = isTorboxEnabledForService('vik1ngfile');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'vik1ngfile');
         
         if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           try {
@@ -2437,9 +4112,16 @@ function downloadBunkrFile(queueItem) {
             if (tbFiles && tbFiles.length > 0 && tbFiles[0].directUrl) {
               directUrl = tbFiles[0].directUrl;
               referer = 'https://torbox.app/';
+              queueItem.isTorbox = true;
             }
           } catch (e) {
-            console.warn('[Vik1ngFile Worker] Torbox falhou, tentando resolução nativa:', e.message);
+            if (e && e.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+            }
+            throw e;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para Vik1ngFile: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
         
@@ -2451,7 +4133,7 @@ function downloadBunkrFile(queueItem) {
       } else if (queueItem.id && (queueItem.id.startsWith('gofile_') || isGoFileUrl(queueItem.url))) {
         console.log(`[GoFile Worker] Resolvendo URL direta de alta velocidade para "${queueItem.name}"...`);
         const targetPageUrl = queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
-        const useTorbox = isTorboxEnabledForService('gofile');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'gofile');
         
         if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           try {
@@ -2462,10 +4144,17 @@ function downloadBunkrFile(queueItem) {
               if (matched && matched.directUrl) {
                 directUrl = matched.directUrl;
                 referer = 'https://torbox.app/';
+                queueItem.isTorbox = true;
               }
             }
           } catch (e) {
-            console.warn('[GoFile Worker] Torbox falhou, tentando resolução nativa:', e.message);
+            if (e && e.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+            }
+            throw e;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para GoFile: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
         
@@ -2492,28 +4181,57 @@ function downloadBunkrFile(queueItem) {
       } else if (queueItem.id && (queueItem.id.startsWith('send_') || isSendUrl(queueItem.sendUrl || queueItem.url))) {
         console.log(`[Send Worker] Resolvendo URL direta do Send para "${queueItem.name}"...`);
         const fileCode = queueItem.numericId || (queueItem.sendUrl ? queueItem.sendUrl.split('/').pop() : '');
-        const useTorbox = isTorboxEnabledForService('send');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'send');
+        if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
+          queueItem.isTorbox = true;
+          updateQueueUI();
+        }
         const sendInfo = await resolveSendDirectUrl(
           fileCode,
           queueItem.sendUrl || queueItem.url || queueItem.directUrl,
           config.torboxApiKey,
           useTorbox,
-          (statusMsg, percent) => {
+          (statusMsg, percent, liveMeta) => {
+            if (liveMeta && applyTorboxMetadataToQueueItem(queueItem, liveMeta.name, liveMeta.size)) {
+              localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+              const updDir = path.dirname(localFilePath);
+              if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+            }
             queueItem.cloudProgress = percent;
             queueItem.cloudMessage = statusMsg;
+            if (percent >= 100) {
+              queueItem.isCloudProcessing = false;
+              queueItem.isFinished = true;
+              delete queueItem.cloudMessage;
+              delete queueItem.cloudStatus;
+            }
             updateQueueUI();
-          }
+          },
+          abortController.signal
         );
         if (sendInfo && sendInfo.isTorbox) {
+          queueItem.isTorbox = true;
+          queueItem.isCloudProcessing = false;
+          queueItem.isFinished = true;
           delete queueItem.cloudMessage;
+          delete queueItem.cloudStatus;
+          if (applyTorboxMetadataToQueueItem(queueItem, sendInfo.name, sendInfo.size)) {
+            localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+            const updDir = path.dirname(localFilePath);
+            if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+          }
+          updateQueueUI();
         }
         directUrl = sendInfo ? sendInfo.directUrl : (queueItem.url || queueItem.downloadUrl || directUrl);
         referer = sendInfo ? sendInfo.referer : 'https://send.now/';
+        if (useTorbox && (!directUrl || isSendUrl(directUrl))) {
+          throw new Error('Rota Torbox obrigatória ativa para Send: o Torbox não retornou um link CDN pronto. Download direto em send.now bloqueado.');
+        }
       } else if ((queueItem.id && queueItem.id.startsWith('bunkr_')) || isBunkrUrl(queueItem.url || queueItem.bunkrPageUrl || queueItem.sourceUrl || queueItem.downloadUrl) || queueItem.service === 'Bunkr') {
         // Bunkr realiza download 100% NATIVO e de alta velocidade por padrão
         // Se a chave Torbox do Bunkr estiver LIGADA (torboxForServices.bunkr = true), tenta desproteger via Torbox
         // Se a chave estiver DESLIGADA, o Torbox é 100% ignorado e roda exclusivamente nativo pelo Nexus
-        const isBunkrTorboxAllowed = isTorboxEnabledForService('bunkr');
+        const isBunkrTorboxAllowed = shouldUseTorboxForItem(queueItem, 'bunkr');
         if (isBunkrTorboxAllowed && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           console.log(`[Bunkr Worker] Desprotegendo via Torbox API: "${queueItem.name}"...`);
           try {
@@ -2538,9 +4256,16 @@ function downloadBunkrFile(queueItem) {
               );
               directUrl = tbInfo.directUrl;
               referer = tbInfo.referer || 'https://torbox.app/';
+              queueItem.isTorbox = true;
             }
           } catch (errStag) {
-            console.warn('[Stagnation Worker] Falha no fallback Torbox:', errStag.message);
+            if (errStag && errStag.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${errStag.message})`);
+            }
+            throw errStag;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para Bunkr: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
 
@@ -2570,7 +4295,7 @@ function downloadBunkrFile(queueItem) {
         referer = fdInfo.referer || 'https://fileditchfiles.st/';
       } else if (queueItem.id && (queueItem.id.startsWith('mega_') || queueItem.megaFolderId)) {
         console.log(`[Mega Worker] Resolvendo stream para "${queueItem.name}"...`);
-        const isTorbox = isTorboxEnabledForService('mega') && config.torboxApiKey;
+        const isTorbox = shouldUseTorboxForItem(queueItem, 'mega');
         if (isTorbox) {
           console.log(`[Mega Worker] Resolvendo via Torbox Debrid para "${queueItem.name}"...`);
           queueItem.cloudMessage = 'Enviando para Torbox Debrid...';
@@ -2598,11 +4323,16 @@ function downloadBunkrFile(queueItem) {
                 directUrl = tbInfo.directUrl;
                 referer = tbInfo.referer || 'https://torbox.app/';
                 queueItem.isTorbox = true;
-                queueItem.service = 'torbox';
               }
             }
           } catch (tbErr) {
-            console.warn('[Mega Worker] Falha ao resolver no Torbox:', tbErr.message);
+            if (tbErr && tbErr.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${tbErr.message})`);
+            }
+            throw tbErr;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para MEGA: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
         if (!directUrl) {
@@ -2630,7 +4360,7 @@ function downloadBunkrFile(queueItem) {
           }
         }
 
-        const useTorbox = isTorboxEnabledForService('filekeeper');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'filekeeper');
         if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0 && targetPageUrl) {
           try {
             console.log(`[FileKeeper Worker] Desprotegendo via Torbox API: ${targetPageUrl}`);
@@ -2656,11 +4386,29 @@ function downloadBunkrFile(queueItem) {
                 directUrl = tbInfo.directUrl;
                 referer = tbInfo.referer || 'https://torbox.app/';
                 queueItem.isTorbox = true;
-                queueItem.service = 'torbox';
+                const dnPlaceholder = !queueItem.name || /^(download|arquivo|file|datanodes|free\s*download)/i.test(queueItem.name) || !path.extname(queueItem.name);
+                if (tbItem.name && dnPlaceholder) {
+                  queueItem.name = sanitizePathSegment(tbItem.name);
+                  const splitGrp = extractSplitBaseGroupName(queueItem.name);
+                  if (splitGrp) {
+                    queueItem.folderName = sanitizePathSegment(splitGrp);
+                    queueItem.relativePath = `${queueItem.folderName}/${queueItem.name}`;
+                  }
+                }
+                if (tbItem.size && tbItem.size > 0 && (!queueItem.size || queueItem.size === 0)) {
+                  queueItem.size = tbItem.size;
+                  queueItem.sizeFormatted = tbItem.sizeFormatted || formatBytes(tbItem.size);
+                }
               }
             }
           } catch (e) {
-            console.warn('[FileKeeper Worker] Torbox falhou/não suportado, aplicando resolução nativa:', e.message);
+            if (e && e.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+            }
+            throw e;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para FileKeeper: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
 
@@ -2680,6 +4428,9 @@ function downloadBunkrFile(queueItem) {
             if (queueItem.directUrl && queueItem.directUrl.startsWith('http') && !queueItem.directUrl.includes('filekeeper.net/')) {
               directUrl = queueItem.directUrl;
               referer = 'https://filekeeper.net/';
+            } else {
+              console.log(`[FileKeeper Worker] Roteando para motor navegador integrado: "${queueItem.name}"`);
+              return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal', targetUrl: targetPageUrl });
             }
           }
         }
@@ -2695,37 +4446,76 @@ function downloadBunkrFile(queueItem) {
           }
         }
 
-        const useTorbox = isTorboxEnabledForService('datanodes');
+        const useTorbox = shouldUseTorboxForItem(queueItem, 'datanodes');
         if (useTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0 && targetPageUrl) {
           try {
             console.log(`[DataNodes Worker] Desprotegendo via Torbox API: ${targetPageUrl}`);
+            queueItem.isCloudProcessing = true;
+            queueItem.cloudMessage = 'Enviando DataNodes para o Torbox...';
+            updateQueueUI();
             const tbFiles = await scanTorboxLink(targetPageUrl, config.torboxApiKey);
             if (tbFiles && tbFiles.length > 0 && (tbFiles[0].directUrl || tbFiles[0].torboxId)) {
               const tbItem = tbFiles[0];
               const tbType = tbItem.torboxType || 'webdl';
               const tbId = tbItem.torboxId || 0;
               const tbFileId = tbItem.torboxFileId !== undefined ? tbItem.torboxFileId : 0;
+              const isZip = tbItem.isZipDownload || (tbItem.id && String(tbItem.id).endsWith('_zip'));
+              queueItem.torboxType = tbType;
+              queueItem.torboxId = tbId;
+              queueItem.torboxFileId = tbFileId;
               const tbInfo = await resolveTorboxDirectUrl(
                 tbItem.fileId || tbItem.id,
                 config.torboxApiKey,
                 tbType,
                 tbId,
                 tbFileId,
-                (statusMsg, percent) => {
+                (statusMsg, percent, liveMeta) => {
+                  if (liveMeta && applyTorboxMetadataToQueueItem(queueItem, liveMeta.name, liveMeta.size)) {
+                    localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                    const updDir = path.dirname(localFilePath);
+                    if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                  }
                   queueItem.cloudProgress = percent;
                   queueItem.cloudMessage = statusMsg;
+                  if (percent >= 100) {
+                    queueItem.isCloudProcessing = false;
+                    queueItem.isFinished = true;
+                    delete queueItem.cloudMessage;
+                    delete queueItem.cloudStatus;
+                  }
                   updateQueueUI();
-                }
+                },
+                isZip,
+                abortController.signal
               );
               if (tbInfo && tbInfo.directUrl && !tbInfo.directUrl.includes('api.torbox.app/v1/api/webdl/requestdl?token=')) {
+                if (applyTorboxMetadataToQueueItem(queueItem, tbInfo.resolvedName || tbItem.name, tbInfo.resolvedSize || tbItem.size)) {
+                  localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                  const updDir = path.dirname(localFilePath);
+                  if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                }
                 directUrl = tbInfo.directUrl;
                 referer = tbInfo.referer || 'https://torbox.app/';
                 queueItem.isTorbox = true;
-                queueItem.service = 'torbox';
+                queueItem.isCloudProcessing = false;
+                queueItem.isFinished = true;
+                queueItem.cloudProgress = 100;
+                delete queueItem.cloudMessage;
+                delete queueItem.cloudStatus;
+                updateQueueUI();
               }
             }
           } catch (e) {
-            console.warn('[DataNodes Worker] Torbox falhou/não suportado, aplicando resolução nativa:', e.message);
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            updateQueueUI();
+            if (e && e.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+            }
+            throw e;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para DataNodes: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
 
@@ -2739,76 +4529,189 @@ function downloadBunkrFile(queueItem) {
           }
         }
       } else if (queueItem.id && (queueItem.id.startsWith('onefichier_') || queueItem.id.startsWith('1fichier_') || (queueItem.url && queueItem.url.includes('1fichier.com')))) {
-        const isTorbox = isTorboxEnabledForService('1fichier') && config.torboxApiKey;
-        if (isTorbox) {
+        const isTorbox = shouldUseTorboxForItem(queueItem, '1fichier');
+        if (isTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           console.log(`[1Fichier Worker] Resolvendo link via Torbox Cloud Debrid para "${queueItem.name}"...`);
-          queueItem.cloudMessage = 'Enviando para Torbox Debrid...';
+          queueItem.isCloudProcessing = true;
+          queueItem.cloudMessage = 'Enviando 1Fichier para o Torbox...';
           updateQueueUI();
           try {
-            const tbFiles = await scanTorboxLink(queueItem.url || queueItem.downloadUrl || queueItem.directUrl, config.torboxApiKey);
+            const tbFiles = await scanTorboxLink(queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || queueItem.directUrl, config.torboxApiKey);
             if (tbFiles && tbFiles.length > 0) {
               const tbItem = tbFiles[0];
               const tbType = tbItem.torboxType || 'webdl';
               const tbId = tbItem.torboxId || 0;
               const tbFileId = tbItem.torboxFileId !== undefined ? tbItem.torboxFileId : 0;
+              const isZip = tbItem.isZipDownload || (tbItem.id && String(tbItem.id).endsWith('_zip'));
+              queueItem.torboxType = tbType;
+              queueItem.torboxId = tbId;
+              queueItem.torboxFileId = tbFileId;
+              const applyF1Meta = (nm, sz) => {
+                const cleanNm = nm ? sanitizePathSegment(String(nm).replace(/^.*[/\\]/, '').trim()) : '';
+                if (cleanNm && !isPlaceholderFilename(cleanNm) && (queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name))) {
+                  queueItem.name = cleanNm;
+                  queueItem.isPlaceholderName = false;
+                  const splitGrp = extractSplitBaseGroupName(cleanNm);
+                  if (splitGrp) {
+                    queueItem.folderName = sanitizePathSegment(splitGrp);
+                    queueItem.relativePath = `${queueItem.folderName}/${cleanNm}`;
+                    queueItem.preserveRelativePath = true;
+                  } else {
+                    queueItem.relativePath = queueItem.folderName ? `${sanitizePathSegment(queueItem.folderName)}/${cleanNm}` : cleanNm;
+                  }
+                  localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                  const updDir = path.dirname(localFilePath);
+                  if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                }
+                if (sz && sz > 0 && (!queueItem.size || queueItem.size === 0)) {
+                  queueItem.size = sz;
+                  queueItem.sizeFormatted = formatBytes(sz);
+                }
+              };
+              applyF1Meta(tbItem.name, tbItem.size);
+              updateQueueUI();
               const tbInfo = await resolveTorboxDirectUrl(
                 tbItem.fileId || tbItem.id,
                 config.torboxApiKey,
                 tbType,
                 tbId,
                 tbFileId,
-                (statusMsg, percent) => {
+                (statusMsg, percent, liveMeta) => {
+                  if (liveMeta) applyF1Meta(liveMeta.name, liveMeta.size);
                   queueItem.cloudProgress = percent;
                   queueItem.cloudMessage = statusMsg;
+                  if (percent >= 100) {
+                    queueItem.isCloudProcessing = false;
+                    queueItem.isFinished = true;
+                    delete queueItem.cloudMessage;
+                    delete queueItem.cloudStatus;
+                  }
                   updateQueueUI();
-                }
+                },
+                isZip,
+                abortController.signal
               );
-              directUrl = tbInfo.directUrl;
-              referer = tbInfo.referer || 'https://torbox.app/';
+              if (tbInfo && tbInfo.directUrl) {
+                applyF1Meta(tbInfo.resolvedName, tbInfo.resolvedSize);
+                directUrl = tbInfo.directUrl;
+                referer = tbInfo.referer || 'https://torbox.app/';
+                queueItem.isCloudProcessing = false;
+                queueItem.isFinished = true;
+                queueItem.cloudProgress = 100;
+                delete queueItem.cloudMessage;
+                delete queueItem.cloudStatus;
+                updateQueueUI();
+              }
             }
           } catch (tbErr) {
-            console.warn('[1Fichier Worker] Falha ao resolver no Torbox:', tbErr.message);
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            updateQueueUI();
+            if (tbErr && (tbErr.isTorboxDailyLimit || (tbErr.message && /cancelado|pausado/i.test(tbErr.message)))) {
+              throw tbErr;
+            }
+            if (tbErr && tbErr.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${tbErr.message})`);
+            }
+            console.warn('[1Fichier Worker] Falha ao resolver no Torbox (fallback direto bloqueado):', tbErr.message);
+            throw tbErr;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para 1Fichier: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
         if (!directUrl) {
-          directUrl = queueItem.directUrl || queueItem.downloadUrl || queueItem.url || '';
-          referer = queueItem.referer || referer;
+          const rawF1Url = queueItem.directUrl || queueItem.downloadUrl || queueItem.url || '';
+          const f1CodeM = String(rawF1Url).match(/1fichier\.com\/\?([a-zA-Z0-9_-]{6,40})/i);
+          directUrl = f1CodeM ? `https://1fichier.com/?${f1CodeM[1]}` : rawF1Url;
+          referer = queueItem.referer || 'https://1fichier.com/';
         }
       } else if (queueItem.id && (queueItem.id.startsWith('rapidgator_') || (queueItem.url && (queueItem.url.includes('rapidgator') || queueItem.url.includes('rg.to'))))) {
-        const isTorbox = isTorboxEnabledForService('rapidgator') && config.torboxApiKey;
-        if (isTorbox) {
+        const isTorbox = shouldUseTorboxForItem(queueItem, 'rapidgator');
+        const targetRgUrl = queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || queueItem.directUrl || '';
+        if (isTorbox && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
           console.log(`[RapidGator Worker] Resolvendo link via Torbox Cloud Debrid para "${queueItem.name}"...`);
-          queueItem.cloudMessage = 'Enviando para Torbox Debrid...';
+          queueItem.isCloudProcessing = true;
+          queueItem.cloudMessage = 'Enviando Rapidgator para o Torbox...';
           updateQueueUI();
           try {
-            const tbFiles = await scanTorboxLink(queueItem.url || queueItem.downloadUrl || queueItem.directUrl, config.torboxApiKey);
+            const tbFiles = await scanTorboxLink(targetRgUrl, config.torboxApiKey);
             if (tbFiles && tbFiles.length > 0) {
               const tbItem = tbFiles[0];
               const tbType = tbItem.torboxType || 'webdl';
               const tbId = tbItem.torboxId || 0;
               const tbFileId = tbItem.torboxFileId !== undefined ? tbItem.torboxFileId : 0;
+              const isZip = tbItem.isZipDownload || (tbItem.id && String(tbItem.id).endsWith('_zip'));
+              queueItem.torboxType = tbType;
+              queueItem.torboxId = tbId;
+              queueItem.torboxFileId = tbFileId;
+              if (applyTorboxMetadataToQueueItem(queueItem, tbItem.name, tbItem.size)) {
+                localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                const updDir = path.dirname(localFilePath);
+                if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+              }
+              updateQueueUI();
               const tbInfo = await resolveTorboxDirectUrl(
                 tbItem.fileId || tbItem.id,
                 config.torboxApiKey,
                 tbType,
                 tbId,
                 tbFileId,
-                (statusMsg, percent) => {
+                (statusMsg, percent, liveMeta) => {
+                  if (liveMeta && applyTorboxMetadataToQueueItem(queueItem, liveMeta.name, liveMeta.size)) {
+                    localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                    const updDir = path.dirname(localFilePath);
+                    if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                  }
                   queueItem.cloudProgress = percent;
                   queueItem.cloudMessage = statusMsg;
+                  if (percent >= 100) {
+                    queueItem.isCloudProcessing = false;
+                    queueItem.isFinished = true;
+                    delete queueItem.cloudMessage;
+                    delete queueItem.cloudStatus;
+                  }
                   updateQueueUI();
-                }
+                },
+                isZip,
+                abortController.signal
               );
-              directUrl = tbInfo.directUrl;
-              referer = tbInfo.referer || 'https://torbox.app/';
+              if (tbInfo && tbInfo.directUrl) {
+                if (applyTorboxMetadataToQueueItem(queueItem, tbInfo.resolvedName, tbInfo.resolvedSize)) {
+                  localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+                  const updDir = path.dirname(localFilePath);
+                  if (!fs.existsSync(updDir)) fs.mkdirSync(updDir, { recursive: true });
+                }
+                directUrl = tbInfo.directUrl;
+                referer = tbInfo.referer || 'https://torbox.app/';
+                queueItem.isCloudProcessing = false;
+                queueItem.isFinished = true;
+                queueItem.cloudProgress = 100;
+                delete queueItem.cloudMessage;
+                delete queueItem.cloudStatus;
+                updateQueueUI();
+              }
             }
           } catch (tbErr) {
-            console.warn('[RapidGator Worker] Falha ao resolver no Torbox:', tbErr.message);
+            queueItem.isCloudProcessing = false;
+            delete queueItem.cloudMessage;
+            updateQueueUI();
+            if (tbErr && (tbErr.isTorboxDailyLimit || tbErr.isTorboxHosterOffline || (tbErr.message && /cancelado|pausado/i.test(tbErr.message)))) {
+              throw tbErr;
+            }
+            if (tbErr && tbErr.isTorboxActiveSlotLimit) {
+              throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${tbErr.message})`);
+            }
+            console.warn('[RapidGator Worker] Falha ao resolver no Torbox (fallback direto bloqueado):', tbErr.message);
+            throw tbErr;
+          }
+          if (!directUrl) {
+            throw new Error('Rota Torbox obrigatória ativa para Rapidgator: o Torbox não retornou o link CDN. Download direto bloqueado.');
           }
         }
         if (!directUrl) {
-          directUrl = queueItem.directUrl || queueItem.downloadUrl || queueItem.url || '';
-          referer = queueItem.referer || referer;
+          directUrl = targetRgUrl || queueItem.directUrl || queueItem.downloadUrl || queueItem.url || '';
+          referer = queueItem.referer || 'https://rapidgator.net/';
         }
       } else if (
         (queueItem.id && queueItem.id.startsWith('megaup_')) ||
@@ -2821,7 +4724,7 @@ function downloadBunkrFile(queueItem) {
           directUrl = queueItem.directUrl;
           referer = queueItem.referer || 'https://megaup.net/';
         } else {
-          const isTorbox = isTorboxEnabledForService('megaup') && config.torboxApiKey;
+          const isTorbox = shouldUseTorboxForItem(queueItem, 'megaup');
           if (isTorbox) {
             try {
               console.log(`[MegaUp Worker] Tentando resolução via Torbox Debrid para "${queueItem.name}"...`);
@@ -2845,9 +4748,16 @@ function downloadBunkrFile(queueItem) {
                 );
                 directUrl = tbInfo.directUrl;
                 referer = tbInfo.referer || 'https://torbox.app/';
+                queueItem.isTorbox = true;
               }
             } catch (e) {
-              console.warn(`[MegaUp Worker] Torbox não disponível para este link:`, e.message);
+              if (e && e.isTorboxActiveSlotLimit) {
+                throw new Error(`HTTP 503 Torbox sem vaga ativa no momento (${e.message})`);
+              }
+              throw e;
+            }
+            if (!directUrl) {
+              throw new Error('Rota Torbox obrigatória ativa para MegaUp: o Torbox não retornou o link CDN. Download direto bloqueado.');
             }
           }
           if (!directUrl) {
@@ -2901,14 +4811,42 @@ function downloadBunkrFile(queueItem) {
 
       console.log(`[HTTP Direct Worker] URL direta obtida com sucesso:`, directUrl);
 
+      // URL direta pronta: define com precisao absoluta se este arquivo foi processado pelo Torbox ou baixado diretamente
+      if (directUrl && String(directUrl).startsWith('http')) {
+        const lowerDirect = String(directUrl).toLowerCase();
+        if (lowerDirect.includes('tb-cdn') || lowerDirect.includes('torbox.app')) {
+          queueItem.isTorbox = true;
+        } else {
+          queueItem.isTorbox = false;
+          delete queueItem.torboxType;
+          delete queueItem.torboxId;
+          delete queueItem.torboxFileId;
+        }
+        queueItem.isCloudProcessing = false;
+        queueItem.isFinished = true;
+        if (queueItem.cloudProgress !== undefined) queueItem.cloudProgress = 100;
+        delete queueItem.cloudMessage;
+        delete queueItem.cloudStatus;
+        updateQueueUI();
+      }
+
       if (abortController.signal.aborted) {
         return reject(new Error('Download cancelado'));
       }
 
+      const service = getItemServiceKey(queueItem);
+
+      if ((!directUrl || !String(directUrl).startsWith('http')) && service !== 'torbox' && service !== 'mega' && service !== 'gdrive' && !megaDecipher) {
+        const fallbackPageUrl = queueItem.originalUrl || queueItem.sourceUrl || queueItem.url || queueItem.downloadUrl || '';
+        if (fallbackPageUrl && fallbackPageUrl.startsWith('http') && !queueItem._triedBrowserFallback) {
+          queueItem._triedBrowserFallback = true;
+          console.log(`[Universal Browser Engine] URL direta nao obtida para "${queueItem.name}". Abrindo navegador integrado para "${fallbackPageUrl}"...`);
+          return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal', targetUrl: fallbackPageUrl });
+        }
+      }
+
       let parsedUrl = new URL(directUrl);
       let transport = parsedUrl.protocol === 'https:' ? https : http;
-
-      const service = getItemServiceKey(queueItem);
 
       const userAgentToUse = (service === 'bunkr')
         ? 'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0'
@@ -2938,6 +4876,13 @@ function downloadBunkrFile(queueItem) {
 
       // Pré-Flight para obter URL CDN final real e tamanho autoritativo dos cabeçalhos (suporta até 5 redirecionamentos HTTP 3xx)
       let supportsRangeHeader = true;
+      let pfLastResult = null;
+
+      if (queueItem.needsBrowserFallback && service !== 'torbox' && service !== 'mega' && service !== 'gdrive' && !megaDecipher && !queueItem._triedBrowserFallback) {
+        queueItem._triedBrowserFallback = true;
+        console.log(`[Universal Browser Engine] Item marcado como pagina interativa. Abrindo navegador integrado para "${queueItem.name}"...`);
+        return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal' });
+      }
 
       try {
         let probeUrl = directUrl;
@@ -3020,12 +4965,26 @@ function downloadBunkrFile(queueItem) {
             }
             let serverMimeType = pfResult.contentType || '';
 
-            const isGenericCurrentName = !queueItem.name || 
-              /^(1fichier|datanodes|filekeeper|megaup|turbo|download|arquivo|file|generic)/i.test(queueItem.name) ||
-              queueItem.name.endsWith('.bin');
+            const isGenericCurrentName = !!queueItem.isPlaceholderName || isPlaceholderFilename(queueItem.name);
 
-            if (serverFileName && (isGenericCurrentName || !path.extname(queueItem.name))) {
-              queueItem.name = serverFileName.replace(/[\\/:*?"<>|]/g, '_');
+            if (serverFileName && !isPlaceholderFilename(serverFileName) && isGenericCurrentName) {
+              queueItem.name = sanitizePathSegment(serverFileName);
+              queueItem.isPlaceholderName = false;
+              const splitGrp = extractSplitBaseGroupName(queueItem.name);
+              if (splitGrp) {
+                queueItem.folderName = sanitizePathSegment(splitGrp);
+                queueItem.relativePath = `${queueItem.folderName}/${queueItem.name}`;
+                queueItem.preserveRelativePath = true;
+              } else {
+                const cleanFolder = extractCleanShowName(queueItem.name);
+                const safeFolder = cleanFolder ? sanitizePathSegment(cleanFolder) : null;
+                queueItem.folderName = safeFolder;
+                queueItem.relativePath = safeFolder ? `${safeFolder}/${queueItem.name}` : queueItem.name;
+              }
+              localFilePath = path.join(config.downloadPath, sanitizeLocalPath(queueItem.relativePath));
+              const pfUpdDir = path.dirname(localFilePath);
+              if (!fs.existsSync(pfUpdDir)) fs.mkdirSync(pfUpdDir, { recursive: true });
+              updateQueueUI();
             }
 
             if (!path.extname(queueItem.name)) {
@@ -3042,7 +5001,17 @@ function downloadBunkrFile(queueItem) {
               }
             }
 
-            if (queueItem.preserveRelativePath && queueItem.relativePath && (queueItem.relativePath.includes('/') || queueItem.relativePath.includes('\\'))) {
+            const pfSplitGroup = extractSplitBaseGroupName(queueItem.name);
+            const curFolderIsSplitOrGeneric = !queueItem.folderName ||
+              queueItem.folderName === 'Downloads' ||
+              /^(download(\s*now)?|avulso|sites?\s*gen|datanodes|filekeeper|1fichier)/i.test(queueItem.folderName) ||
+              !!extractSplitBaseGroupName(queueItem.folderName);
+
+            if (pfSplitGroup && (!queueItem.preserveRelativePath || curFolderIsSplitOrGeneric)) {
+              const safeSplitFolder = sanitizePathSegment(pfSplitGroup);
+              queueItem.folderName = safeSplitFolder;
+              queueItem.relativePath = `${safeSplitFolder}/${queueItem.name}`;
+            } else if (queueItem.preserveRelativePath && queueItem.relativePath && (queueItem.relativePath.includes('/') || queueItem.relativePath.includes('\\'))) {
               const dirPart = queueItem.relativePath.replace(/\\/g, '/').split('/').slice(0, -1).map(s => sanitizePathSegment(s)).filter(Boolean).join('/');
               queueItem.relativePath = dirPart ? `${dirPart}/${queueItem.name}` : queueItem.name;
             } else if (queueItem.folderName && queueItem.folderName !== 'Downloads' && !queueItem.folderName.toLowerCase().includes('avulso')) {
@@ -3057,6 +5026,7 @@ function downloadBunkrFile(queueItem) {
             }
             updateQueueUI();
             supportsRangeHeader = pfResult.isRangeOk;
+            pfLastResult = pfResult;
             break;
           }
         }
@@ -3064,8 +5034,22 @@ function downloadBunkrFile(queueItem) {
         console.warn('[HTTP Direct Worker] Erro no pré-flight de cabeçalhos:', e.message);
       }
 
+      const mustStayTorbox = shouldUseTorboxForItem(queueItem, service);
+      const isUniversalFallbackEligible = !mustStayTorbox && service !== 'torbox' && service !== 'mega' && service !== 'gdrive' && !megaDecipher && !queueItem._triedBrowserFallback;
+      const preflightIsWebPageOrBlocked = pfLastResult && (
+        (pfLastResult.contentType && pfLastResult.contentType.toLowerCase().includes('text/html')) ||
+        [401, 403, 405, 429, 503].includes(pfLastResult.statusCode)
+      );
+      if (isUniversalFallbackEligible && preflightIsWebPageOrBlocked) {
+        queueItem._triedBrowserFallback = true;
+        console.log(`[Universal Browser Engine] Pre-flight detectou pagina HTML ou protecao (HTTP ${pfLastResult.statusCode}, ${pfLastResult.contentType || 'n/a'}). Abrindo navegador integrado para "${queueItem.name}"...`);
+        return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal' });
+      }
+
       const mode = getDownloadMode(service);
-      const isMultiMode = !megaDecipher && (service !== 'terabox' && service !== 'onedrive' && service !== 'mega') && mode === 'multi' && (queueItem.size > 5 * 1024 * 1024) && supportsRangeHeader;
+      const isTorboxCdn = !!(queueItem.isTorbox || queueItem.torboxId || queueItem.routingMode === 'torbox_nexus' || (directUrl && String(directUrl).includes('tb-cdn')));
+      // Para Torbox CDN e arquivos grandes (>250 MB), usa stream sequencial continuo (offset 0) para evitar que o NTFS trave o pool libuv preenchendo zeros em offsets de multiplos GB em HDs mecanicos (ex: drive T:)
+      const isMultiMode = !megaDecipher && !isTorboxCdn && (service !== 'terabox' && service !== 'onedrive' && service !== 'mega' && service !== 'torbox') && mode === 'multi' && (queueItem.size > 5 * 1024 * 1024 && queueItem.size <= 250 * 1024 * 1024) && supportsRangeHeader;
 
       let lastTime = Date.now();
       let lastBytes = 0;
@@ -3099,7 +5083,8 @@ function downloadBunkrFile(queueItem) {
             } else if (now - stagnantStartTime >= 60 * 1000) { // 1 minuto (60.000 ms) estagnado
               console.warn(`[Stagnation Guard] Download de "${queueItem.name}" parado a 0 KB/s por 1 minuto. Avançando a fila...`);
               const sKeyStag = getItemServiceKey(queueItem);
-              if (isTorboxEnabledForService(sKeyStag) && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
+              const alreadyUsingTorbox = !!(queueItem.isTorbox || queueItem.torboxId || (directUrl && String(directUrl).includes('tb-cdn')));
+              if (!alreadyUsingTorbox && shouldUseTorboxForItem(queueItem, sKeyStag) && config.torboxApiKey && config.torboxApiKey.trim().length > 0) {
                 console.log(`[Stagnation Guard] Alternando "${queueItem.name}" para o Torbox após 1 min a 0 KB/s...`);
                 queueItem.useTorboxFallback = true;
                 queueItem.cloudMessage = 'Download estagnado por 1min (0 KB/s). Alternando para o Torbox...';
@@ -3108,7 +5093,7 @@ function downloadBunkrFile(queueItem) {
                 return reject(new Error('Download estagnado por 1 minuto a 0 KB/s. Alternando para o Torbox...'));
               } else {
                 cleanupAndAbort();
-                return reject(new Error('Download estagnado a 0 KB/s por 1 minuto consecutivo. Avançando para o próximo.'));
+                return reject(new Error('ETIMEDOUT: Download estagnado a 0 KB/s por 1 minuto consecutivo.'));
               }
             }
           } else {
@@ -3119,111 +5104,14 @@ function downloadBunkrFile(queueItem) {
         }
       }, 500);
 
-      // Multiconexão Otimizada (4 segmentos paralelos)
-      if (isMultiMode && queueItem.size > 0) {
-        console.log(`[HTTP Direct Worker] Iniciando multiconexão (4 conexões) para ${service}: "${queueItem.name}"`);
-        const numSegments = 4;
-        const totalSize = queueItem.size;
-        const segmentSize = Math.floor(totalSize / numSegments);
-
-        fs.writeFileSync(localFilePath, '');
-        fs.truncateSync(localFilePath, totalSize);
-
-        let segmentsProgress = new Array(numSegments).fill(0);
-        const segmentPromises = [];
-
-        for (let i = 0; i < numSegments; i++) {
-          const start = i * segmentSize;
-          const end = (i === numSegments - 1) ? totalSize - 1 : (start + segmentSize - 1);
-          const segmentIndex = i;
-
-          const p = new Promise((resSeg, rejSeg) => {
-            const segOptions = {
-              ...reqOptions,
-              headers: {
-                ...reqOptions.headers,
-                'Range': `bytes=${start}-${end}`
-              }
-            };
-
-            const downloadSegmentWithRedirects = (segUrl, segOpts, redCount = 0) => {
-              if (redCount > 5) return rejSeg(new Error('Muitos redirecionamentos no segmento'));
-              const segParsed = new URL(segUrl);
-              const segTransport = segParsed.protocol === 'https:' ? https : http;
-
-              const req = segTransport.get(segUrl, segOpts, res => {
-                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                  let nxt = res.headers.location;
-                  if (nxt.startsWith('/')) {
-                    nxt = `${segParsed.protocol}//${segParsed.host}${nxt}`;
-                  }
-                  req.destroy();
-                  return downloadSegmentWithRedirects(nxt, segOpts, redCount + 1);
-                }
-
-                if (res.statusCode !== 200 && res.statusCode !== 206) {
-                  return rejSeg(new Error(`Servidor retornou HTTP ${res.statusCode}`));
-                }
-                if (res.headers['content-type'] && res.headers['content-type'].toLowerCase().includes('text/html')) {
-                  req.destroy();
-                  return rejSeg(new Error('Servidor retornou HTML no segmento em vez de binario'));
-                }
-
-                const writeStream = fs.createWriteStream(localFilePath, {
-                  flags: 'r+',
-                  start: start,
-                  highWaterMark: 1024 * 1024
-                });
-
-                res.on('data', chunk => {
-                  if (isAborted) return;
-                  segmentsProgress[segmentIndex] += chunk.length;
-                  queueItem.downloadedBytes = segmentsProgress.reduce((a, b) => a + b, 0);
-                });
-
-                res.pipe(writeStream);
-
-                writeStream.on('finish', () => {
-                  writeStream.close();
-                  resSeg();
-                });
-
-                writeStream.on('error', rejSeg);
-                res.on('error', rejSeg);
-              });
-
-              req.setTimeout(15000, () => {
-                try { req.destroy(); } catch (e) {}
-                rejSeg(new Error('Timeout de conexão com servidor CDN'));
-              });
-
-              req.on('error', rejSeg);
-              return req;
-            };
-
-            downloadSegmentWithRedirects(directUrl, segOptions);
-          });
-
-          segmentPromises.push(p);
+      // Conexão Única criada sob demanda (buffer sequencial de 4 MB para escrita fluida em HDs de alta capacidade)
+      let singleWriteStream = null;
+      const startSingleDownload = (targetUrl, currentReqOptions, redirectCount = 0) => {
+        if (!singleWriteStream || singleWriteStream.destroyed) {
+          singleWriteStream = fs.createWriteStream(localFilePath, { highWaterMark: 4 * 1024 * 1024 });
         }
+        const writeStream = singleWriteStream;
 
-        try {
-          await Promise.all(segmentPromises);
-          clearInterval(progressInterval);
-          return resolve();
-        } catch (err) {
-          console.warn(`[HTTP Direct Worker] Multiconexão falhou (${err.message}). Migrando para conexão única de segurança...`);
-          try { fs.writeFileSync(localFilePath, ''); } catch (e) {}
-          queueItem.downloadedBytes = 0;
-          return startSingleDownload(directUrl, reqOptions);
-        }
-      }
-
-      // Conexão Única (Single stream fallback)
-      console.log(`[HTTP Direct Worker] Iniciando conexão única para ${service}: "${queueItem.name}"`);
-      const writeStream = fs.createWriteStream(localFilePath, { highWaterMark: 1024 * 1024 });
-
-      function startSingleDownload(targetUrl, currentReqOptions, redirectCount = 0) {
         if (redirectCount > 10) {
           clearInterval(progressInterval);
           writeStream.destroy();
@@ -3277,6 +5165,11 @@ function downloadBunkrFile(queueItem) {
             clearInterval(progressInterval);
             writeStream.destroy();
             cleanupFileOnFailure();
+            if ([401, 403, 405, 429, 503].includes(res.statusCode) && !mustStayTorbox && service !== 'torbox' && service !== 'mega' && service !== 'gdrive' && !megaDecipher && !queueItem._triedBrowserFallback && !isAborted) {
+              queueItem._triedBrowserFallback = true;
+              console.log(`[Universal Browser Engine] Stream retornou HTTP ${res.statusCode}. Migrando automaticamente para o navegador integrado...`);
+              return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal' });
+            }
             return reject(new Error(`Servidor retornou HTTP ${res.statusCode}`));
           }
 
@@ -3284,6 +5177,11 @@ function downloadBunkrFile(queueItem) {
             clearInterval(progressInterval);
             writeStream.destroy();
             cleanupFileOnFailure();
+            if (!mustStayTorbox && service !== 'torbox' && service !== 'mega' && service !== 'gdrive' && !megaDecipher && !queueItem._triedBrowserFallback && !isAborted) {
+              queueItem._triedBrowserFallback = true;
+              console.log(`[Universal Browser Engine] Stream retornou HTML em vez de binario. Migrando automaticamente para o navegador integrado...`);
+              return downloadUniversalViaElectron(queueItem, abortController, localFilePath, resolve, reject, { mode: 'universal' });
+            }
             return reject(new Error('Servidor ou antivírus retornou página HTML em vez do arquivo binário.'));
           }
 
@@ -3293,6 +5191,9 @@ function downloadBunkrFile(queueItem) {
             queueItem.sizeFormatted = formatBytes(totalLength);
           }
 
+          // Cabecalhos HTTP recebidos com sucesso: desativa o timeout de socket de conexao inicial e delega o monitoramento ao stallWatchdog (60s)
+          try { req.setTimeout(0); } catch (e) {}
+
           let lastDataReceivedTime = Date.now();
           const stallWatchdog = setInterval(() => {
             if (isAborted) {
@@ -3300,10 +5201,10 @@ function downloadBunkrFile(queueItem) {
               return;
             }
             const timeSinceLastData = Date.now() - lastDataReceivedTime;
-            if (timeSinceLastData > 15000) {
+            if (timeSinceLastData > 60000) {
               console.warn(`[HTTP Direct Worker] Download estagnado (${Math.round(timeSinceLastData / 1000)}s sem transferência de dados). Destruindo conexão travada...`);
               clearInterval(stallWatchdog);
-              try { req.destroy(new Error('Conexão estagnada: nenhum dado recebido nos últimos 15 segundos do servidor CDN')); } catch (e) {}
+              try { req.destroy(new Error('ETIMEDOUT: Conexão estagnada sem dados nos últimos 60 segundos')); } catch (e) {}
             }
           }, 3000);
 
@@ -3340,6 +5241,7 @@ function downloadBunkrFile(queueItem) {
           });
         });
 
+        currentReqs.push(req);
         const onAbort = () => {
           try { req.destroy(); } catch (e) {}
           try { writeStream.destroy(); } catch (e) {}
@@ -3348,7 +5250,7 @@ function downloadBunkrFile(queueItem) {
 
         req.setTimeout(30000, () => {
           console.warn('[HTTP Direct Worker] Socket timeout (30s sem dados de resposta do CDN). Destruindo requisição pendente...');
-          try { req.destroy(new Error('Tempo limite de conexão esgotado (Servidor CDN sem resposta)')); } catch (e) {}
+          try { req.destroy(new Error('ETIMEDOUT: Tempo limite de conexão esgotado (Servidor CDN sem resposta)')); } catch (e) {}
         });
 
         req.on('socket', socket => {
@@ -3369,12 +5271,156 @@ function downloadBunkrFile(queueItem) {
             return startSingleDownload(httpUrl, currentReqOptions, redirectCount);
           }
           clearInterval(progressInterval);
-          writeStream.destroy();
+          if (writeStream && !writeStream.destroyed) writeStream.destroy();
           reject(err);
         });
+      };
+
+      // Multiconexão Otimizada (sem fs.truncateSync bloqueante de 6 GB e com destruicao segura de handles antes do fallback)
+      if (isMultiMode && queueItem.size > 0) {
+        const isTorboxCdn = !!(queueItem.isTorbox || queueItem.torboxId || (directUrl && String(directUrl).includes('tb-cdn')));
+        const numSegments = isTorboxCdn ? 2 : 4;
+        console.log(`[HTTP Direct Worker] Iniciando multiconexão (${numSegments} conexões) para ${service}: "${queueItem.name}"`);
+        const totalSize = queueItem.size;
+        const segmentSize = Math.floor(totalSize / numSegments);
+
+        // Cria arquivo vazio instantaneamente sem travar a main thread zerando 6 GB no disco
+        fs.writeFileSync(localFilePath, '');
+
+        let segmentsProgress = new Array(numSegments).fill(0);
+        const segmentPromises = [];
+        const activeSegReqs = [];
+        const activeSegStreams = [];
+        let multiFailed = false;
+
+        const destroyAllSegments = () => {
+          multiFailed = true;
+          activeSegReqs.forEach(r => { try { r.destroy(); } catch (e) {} });
+          activeSegStreams.forEach(s => { try { s.destroy(); } catch (e) {} });
+          activeSegReqs.length = 0;
+          activeSegStreams.length = 0;
+        };
+
+        for (let i = 0; i < numSegments; i++) {
+          const start = i * segmentSize;
+          const end = (i === numSegments - 1) ? totalSize - 1 : (start + segmentSize - 1);
+          const segmentIndex = i;
+
+          const p = new Promise((resSeg, rejSeg) => {
+            const failSeg = (err) => {
+              destroyAllSegments();
+              rejSeg(err);
+            };
+            const segOptions = {
+              ...reqOptions,
+              headers: {
+                ...reqOptions.headers,
+                'Range': `bytes=${start}-${end}`
+              }
+            };
+
+            const downloadSegmentWithRedirects = (segUrl, segOpts, redCount = 0) => {
+              if (multiFailed || isAborted) return resSeg();
+              if (redCount > 5) return failSeg(new Error('Muitos redirecionamentos no segmento'));
+              const segParsed = new URL(segUrl);
+              const segTransport = segParsed.protocol === 'https:' ? https : http;
+
+              const req = segTransport.get(segUrl, segOpts, res => {
+                if (multiFailed || isAborted) {
+                  try { req.destroy(); } catch (e) {}
+                  return resSeg();
+                }
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                  let nxt = res.headers.location;
+                  if (nxt.startsWith('/')) {
+                    nxt = `${segParsed.protocol}//${segParsed.host}${nxt}`;
+                  }
+                  req.destroy();
+                  return downloadSegmentWithRedirects(nxt, segOpts, redCount + 1);
+                }
+
+                if (res.statusCode !== 200 && res.statusCode !== 206) {
+                  try { req.destroy(); } catch (e) {}
+                  return failSeg(new Error(`Servidor retornou HTTP ${res.statusCode}`));
+                }
+                if (res.headers['content-type'] && res.headers['content-type'].toLowerCase().includes('text/html')) {
+                  try { req.destroy(); } catch (e) {}
+                  return failSeg(new Error('Servidor retornou HTML no segmento em vez de binario'));
+                }
+
+                const segWriteStream = fs.createWriteStream(localFilePath, {
+                  flags: 'r+',
+                  start: start,
+                  highWaterMark: 1024 * 1024
+                });
+                activeSegStreams.push(segWriteStream);
+
+                res.on('data', chunk => {
+                  if (isAborted || multiFailed) return;
+                  segmentsProgress[segmentIndex] += chunk.length;
+                  queueItem.downloadedBytes = segmentsProgress.reduce((a, b) => a + b, 0);
+                });
+
+                res.pipe(segWriteStream);
+
+                segWriteStream.on('finish', () => {
+                  try { segWriteStream.close(); } catch (e) {}
+                  resSeg();
+                });
+
+                segWriteStream.on('error', failSeg);
+                res.on('error', failSeg);
+              });
+
+              activeSegReqs.push(req);
+              currentReqs.push(req);
+
+              req.setTimeout(30000, () => {
+                try { req.destroy(); } catch (e) {}
+                failSeg(new Error('Timeout de conexão com servidor CDN'));
+              });
+
+              req.on('error', (eReq) => {
+                if (multiFailed || isAborted) return resSeg();
+                failSeg(eReq);
+              });
+              return req;
+            };
+
+            downloadSegmentWithRedirects(directUrl, segOptions);
+          });
+
+          segmentPromises.push(p);
+        }
+
+        try {
+          await Promise.all(segmentPromises);
+          if (isAborted) {
+            clearInterval(progressInterval);
+            return reject(new Error('Download cancelado pelo usuário'));
+          }
+          clearInterval(progressInterval);
+          return resolve();
+        } catch (err) {
+          destroyAllSegments();
+          if (isAborted) {
+            clearInterval(progressInterval);
+            return reject(new Error('Download cancelado pelo usuário'));
+          }
+          console.warn(`[HTTP Direct Worker] Multiconexão falhou (${err.message}). Migrando para conexão única de segurança...`);
+          // Aguarda 200ms para o Windows liberar os handles dos segmentos antes de reabrir o arquivo em modo unico
+          await new Promise(r => setTimeout(r, 200));
+          try { fs.writeFileSync(localFilePath, ''); } catch (e) {}
+          queueItem.downloadedBytes = 0;
+          lastBytes = 0;
+          stagnantStartTime = null;
+          return startSingleDownload(directUrl, reqOptions, 0);
+        }
       }
 
-      startSingleDownload(directUrl, reqOptions, 0);
+      // Conexão Única (Single stream)
+      console.log(`[HTTP Direct Worker] Iniciando conexão única para ${service}: "${queueItem.name}"`);
+      return startSingleDownload(directUrl, reqOptions, 0);
     } catch (err) {
       reject(err);
     }
@@ -3396,6 +5442,10 @@ function downloadFile(queueItem) {
     if (!driveService) {
       return reject(new Error('Google Drive desconectado'));
     }
+    queueItem.isTorbox = false;
+    delete queueItem.torboxType;
+    delete queueItem.torboxId;
+    delete queueItem.torboxFileId;
 
     const localFilePath = path.join(config.downloadPath, queueItem.relativePath);
     const localDir = path.dirname(localFilePath);
@@ -3717,6 +5767,7 @@ ipcMain.handle('get-config', () => {
 });
 
 ipcMain.handle('set-config', (event, newConfig) => {
+  const hasTorboxSvcUpdate = !!(newConfig && newConfig.torboxForServices && typeof newConfig.torboxForServices === 'object');
   config = {
     ...config,
     ...newConfig,
@@ -3733,8 +5784,34 @@ ipcMain.handle('set-config', (event, newConfig) => {
       ...(newConfig.serviceMaxConcurrent || {})
     }
   };
+  if (hasTorboxSvcUpdate) {
+    config.torboxServicesUpdatedAt = Date.now();
+  }
   saveConfig();
+  downloadQueue.forEach(item => {
+    if (item.status === 'pending') {
+      const sKey = getItemServiceKey(item);
+      if (shouldUseTorboxForItem(item, sKey)) {
+        item.routingMode = 'torbox_nexus';
+        if (!item.torboxId) scheduleTorboxPreSubmit(item);
+      } else {
+        item.routingMode = 'nexus_only';
+        item.isTorbox = false;
+        delete item.torboxType;
+        delete item.torboxId;
+        delete item.torboxFileId;
+        item.isCloudProcessing = false;
+        delete item.cloudMessage;
+        delete item.cloudProgress;
+        delete item.cloudStatus;
+      }
+    }
+  });
+  updateQueueUI();
   processQueue();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('config-updated', config);
+  }
   return config;
 });
 
@@ -3780,6 +5857,23 @@ ipcMain.handle('open-telemetry-folder', async () => {
     }
     await shell.openPath(folder);
     return { success: true, path: folder };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('get-adaptive-learning-stats', async () => {
+  try {
+    return { success: true, stats: getAdaptiveSummaryStats() };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('clear-adaptive-learning-memory', async () => {
+  try {
+    const stats = clearAdaptiveMemory();
+    return { success: true, stats };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -3854,13 +5948,21 @@ function detectHosterNameFromUrl(url) {
   if (u.includes('bunkr')) return 'Bunkr';
   if (u.includes('drime.cloud')) return 'Drime Cloud';
   if (u.includes('turbo.cr') || u.includes('turbocdn')) return 'Turbo.cr';
-  if (u.includes('vik1ngfile') || u.includes('vikingfile')) return 'Vik1ngFile';
+  if (u.includes('vik1ngfile') || u.includes('vik1ngf1le') || u.includes('vikingfile')) return 'Vik1ngFile';
   if (u.includes('pixeldrain')) return 'PixelDrain';
   if (u.includes('mega.nz') || u.includes('mega.co.nz')) return 'MEGA';
   if (u.includes('terabox') || u.includes('1024tera') || u.includes('gibibox') || u.includes('freeterabox')) return 'TeraBox';
   if (u.includes('mediafire')) return 'MediaFire';
   if (u.includes('gofile.io')) return 'GoFile';
   if (u.includes('send.cm') || u.includes('send.now') || u.includes('sendit.cloud')) return 'Send';
+  if (u.includes('datanodes')) return 'DataNodes';
+  if (u.includes('1fichier')) return '1Fichier';
+  if (u.includes('rapidgator') || u.includes('rg.to')) return 'Rapidgator';
+  if (u.includes('multiup.io') || u.includes('multiup.org')) return 'MultiUp';
+  if (u.includes('megaup')) return 'MegaUp';
+  if (u.includes('filekeeper')) return 'FileKeeper';
+  if (u.includes('fileditch')) return 'FileDitch';
+  if (u.includes('filester')) return 'Filester';
   if (u.includes('onedrive') || u.includes('sharepoint')) return 'Microsoft OneDrive';
   if (u.includes('drive.google')) return 'Google Drive';
   if (u.includes('dl.playstation.net') || u.includes('playstation.net')) return 'PlayStation';
@@ -4110,6 +6212,11 @@ async function scanSingleUrl(link) {
     }
   }
 
+  // 0.6. Links de espelhos MultiUp.io / MultiUp.org
+  if (link.toLowerCase().includes('multiup.io/') || link.toLowerCase().includes('multiup.org/')) {
+    return await scanMultiUpLink(link);
+  }
+
   // 1. Links de Hoster / Torbox
   const domainMatch = link.match(/https?:\/\/(?:www\.)?([^\/]+)/i);
   const domainStr = domainMatch ? domainMatch[1].toLowerCase() : '';
@@ -4131,8 +6238,34 @@ async function scanSingleUrl(link) {
   else if (domainStr.includes('vik1ng') || domainStr.includes('viking')) hosterKey = 'vik1ngfile';
 
   if (hosterKey !== 'generic' && isTorboxEnabledForService(hosterKey)) {
-    const tbFiles = await scanTorboxWithFastTimeout(link, config.torboxApiKey, 12000);
-    if (tbFiles && tbFiles.length > 0) return tbFiles;
+    try {
+      const tbFiles = await scanTorboxWithFastTimeout(link, config.torboxApiKey, 12000);
+      if (tbFiles && tbFiles.length > 0) return tbFiles;
+    } catch (eTbScan) {
+      if (hosterKey === 'rapidgator') {
+        console.warn(`[Main] Torbox indisponivel para Rapidgator (${eTbScan.message}), extraindo metadados diretos da pagina Rapidgator...`);
+        return await scanRapidgatorLink(link);
+      }
+      if (hosterKey === '1fichier') {
+        console.warn(`[Main] Torbox indisponivel para 1Fichier (${eTbScan.message}), extraindo metadados diretos da pagina 1Fichier...`);
+        return await scan1FichierLink(link);
+      }
+      if (hosterKey === 'datanodes') {
+        console.warn(`[Main] Torbox indisponivel para DataNodes (${eTbScan.message}), extraindo metadados diretos da pagina DataNodes...`);
+        return await scanDataNodesLink(link);
+      }
+      throw eTbScan;
+    }
+  }
+
+  if (hosterKey === 'rapidgator') {
+    return await scanRapidgatorLink(link);
+  }
+  if (hosterKey === '1fichier') {
+    return await scan1FichierLink(link);
+  }
+  if (hosterKey === 'datanodes') {
+    return await scanDataNodesLink(link);
   }
 
   // Se for generic e Torbox estiver ativado para generic:
@@ -4381,13 +6514,14 @@ function addFilesToQueue(files) {
     }
     const itemSourceUrl = file.bunkrPageUrl || file.sourceUrl || file.originUrl || file.albumUrl || file.pageUrl || file.teraboxUrl || file.mediafireUrl || file.oneDriveUrl || file.url || file.directUrl || file.link || null;
 
-    let pureFileName = file.name || 'Arquivo';
-    if (pureFileName.includes('/')) pureFileName = pureFileName.split('/').pop();
-    if (pureFileName.includes('\\')) pureFileName = pureFileName.split('\\').pop();
+    let pureFileName = String(file.name || 'Arquivo').trim();
+    if (pureFileName.includes('/')) pureFileName = pureFileName.split('/').pop().trim();
+    if (pureFileName.includes('\\')) pureFileName = pureFileName.split('\\').pop().trim();
 
     let folderName;
     let finalRelativePath;
     const isPreserveTree = !!(file.preserveRelativePath && file.relativePath && (file.relativePath.includes('/') || file.relativePath.includes('\\')));
+    const splitBaseGroup = extractSplitBaseGroupName(pureFileName);
 
     if (isPreserveTree) {
       const normalizedSegs = file.relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
@@ -4396,6 +6530,13 @@ function addFilesToQueue(files) {
       pureFileName = safeFile;
       folderName = dirSegs[0] || (file.folderName ? sanitizePathSegment(file.folderName) : 'Pasta_Google_Drive');
       finalRelativePath = dirSegs.length > 0 ? `${dirSegs.join('/')}/${pureFileName}` : pureFileName;
+    } else if (splitBaseGroup) {
+      // Arquivos divididos em partes (.001/.002, .part1.rar, .r00, _0.pkg) sempre compartilham a mesma pasta limpa
+      const safeFile = sanitizePathSegment(pureFileName);
+      const safeFolder = sanitizePathSegment(splitBaseGroup);
+      pureFileName = safeFile;
+      folderName = safeFolder;
+      finalRelativePath = `${safeFolder}/${safeFile}`;
     } else {
       let rawFolderName = file.folderName || (file.relativePath && (file.relativePath.includes('/') || file.relativePath.includes('\\')) ? file.relativePath.split(/[/\\]/)[0] : file.name);
       
@@ -4435,12 +6576,14 @@ function addFilesToQueue(files) {
     const cleanSendUrl = (file.sendUrl && isSendUrl(file.sendUrl)) ? file.sendUrl : (isSendUrl(file.url) ? file.url : null);
     const extractedFileId = file.fileId || (file.id && String(file.id).startsWith('bunkr_') ? file.id.replace('bunkr_', '') : (itemSourceUrl ? (itemSourceUrl.match(/\/(?:f|v|i|d)\/([a-zA-Z0-9_-]+)/i) || [])[1] : null));
 
-    downloadQueue.push({
+    const pushedItem = {
       id: file.id || `file_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       fileId: extractedFileId,
       gdriveFileId: file.gdriveFileId || null,
       resourceKey: file.resourceKey || null,
       preserveRelativePath: isPreserveTree || !!file.preserveRelativePath,
+      needsBrowserFallback: !!file.needsBrowserFallback,
+      routingMode: file.routingMode || null,
       service: file.service || null,
       numericId: file.numericId || null,
       bunkrPageUrl: file.bunkrPageUrl || (isBunkr ? (file.url || itemSourceUrl) : null),
@@ -4462,6 +6605,16 @@ function addFilesToQueue(files) {
       torboxId: file.torboxId || 0,
       torboxFileId: (file.torboxFileId !== undefined && file.torboxFileId !== null) ? file.torboxFileId : 0,
       torboxDownloadUrl: file.torboxDownloadUrl || null,
+      isTorbox: !!(file.isTorbox || file.torboxType || (file.torboxId && file.torboxId > 0) || (file.id && String(file.id).startsWith('torbox_'))),
+      isZipDownload: !!file.isZipDownload,
+      isFinished: !!file.isFinished,
+      isCloudProcessing: !!file.isCloudProcessing,
+      cloudProgress: file.cloudProgress !== undefined ? file.cloudProgress : undefined,
+      cloudStatus: file.cloudStatus || null,
+      cloudMessage: file.cloudMessage || null,
+      originalUrl: file.originalUrl || itemSourceUrl || null,
+      originPageUrl: file.originPageUrl || file.pageUrl || null,
+      originPageTitle: file.originPageTitle || file.albumTitle || null,
       sourceUrl: itemSourceUrl,
       url: file.url || itemSourceUrl || null,
       directUrl: isBunkr ? '' : (file.directUrl || (isSend ? '' : file.url) || file.downloadUrl || file.torboxDownloadUrl || null),
@@ -4469,6 +6622,9 @@ function addFilesToQueue(files) {
       referer: file.referer || null,
       cookieHeader: file.cookieHeader || null,
       name: pureFileName,
+      isPlaceholderName: file.isPlaceholderName !== undefined ? !!file.isPlaceholderName : isPlaceholderFilename(pureFileName),
+      alternateMirrors: Array.isArray(file.alternateMirrors) ? file.alternateMirrors : null,
+      multiUpUrl: file.multiUpUrl || null,
       size: file.size,
       relativePath: finalRelativePath,
       folderName: folderName,
@@ -4483,7 +6639,27 @@ function addFilesToQueue(files) {
       eta: 0,
       error: null,
       addedAt: file.addedAt || Date.now()
-    });
+    };
+    downloadQueue.push(pushedItem);
+    // Dispara pre-submissao imediata no Torbox em segundo plano (resolve nome, tamanho, pasta e inicia cache mesmo para itens aguardando slot local)
+    scheduleTorboxPreSubmit(pushedItem);
+    // Enriquece metadados reais (nome, tamanho e pasta) via HTTP GET leve em segundo plano para Rapidgator, 1Fichier e DataNodes
+    const pUrl = pushedItem.originalUrl || pushedItem.url || '';
+    if ((!pushedItem.size || pushedItem.isPlaceholderName) && pUrl) {
+      if (String(pushedItem.id).startsWith('rapidgator_') || /rapidgator\.|rg\.to/i.test(pUrl)) {
+        scanRapidgatorLink(pUrl).then(rgList => {
+          if (rgList && rgList[0] && applyTorboxMetadataToQueueItem(pushedItem, rgList[0].name, rgList[0].size)) updateQueueUI();
+        }).catch(() => {});
+      } else if (String(pushedItem.id).startsWith('1fichier_') || String(pushedItem.id).startsWith('onefichier_') || /1fichier\.com/i.test(pUrl)) {
+        scan1FichierLink(pUrl).then(f1List => {
+          if (f1List && f1List[0] && applyTorboxMetadataToQueueItem(pushedItem, f1List[0].name, f1List[0].size)) updateQueueUI();
+        }).catch(() => {});
+      } else if (String(pushedItem.id).startsWith('datanodes_') || /datanodes\.to/i.test(pUrl)) {
+        scanDataNodesLink(pUrl).then(dnList => {
+          if (dnList && dnList[0] && applyTorboxMetadataToQueueItem(pushedItem, dnList[0].name, dnList[0].size)) updateQueueUI();
+        }).catch(() => {});
+      }
+    }
   });
 
   updateQueueUI();
@@ -4704,6 +6880,9 @@ function saveCompletedDownloadToHistory(item) {
     size: item.size || 0,
     sizeFormatted: item.sizeFormatted || formatBytes(item.size || 0),
     folderName: item.folderName || 'Downloads',
+    service: item.service || null,
+    isTorbox: !!(item.isTorbox || item.torboxType || (item.torboxId && item.torboxId > 0) || (item.id && String(item.id).startsWith('torbox_'))),
+    torboxType: item.torboxType || null,
     url: rawDirectUrl,
     sourceUrl: rawSourceUrl,
     source: isExt ? 'extension' : (item.source || 'portable'),

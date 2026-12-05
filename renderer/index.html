@@ -1604,6 +1604,59 @@
             </div>
           </div>
 
+          <!-- 7. APRENDIZADO ADAPTATIVO INTELIGENTE (SITES & HOSTERS) -->
+          <div class="card setting-card" id="card-adaptive-learning-settings">
+            <h2 class="setting-title">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"></path>
+                <line x1="9" y1="21" x2="15" y2="21"></line>
+              </svg>
+              Aprendizado Adaptativo (Sites & Hosters)
+            </h2>
+            <p class="setting-desc">O Nexus Desktop e a Extensão aprendem automaticamente conforme você navega e baixa arquivos: memorizam os sites de origem que você acessa, limpam títulos/partes, descobrem novos domínios de hosters e priorizam os espelhos mais rápidos e estáveis.</p>
+
+            <div class="setting-item" style="margin-top: 14px;">
+              <div style="display: flex; align-items: center; justify-content: space-between;">
+                <div>
+                  <label class="setting-label" style="margin-bottom: 2px;">Ativar Aprendizado Contínuo (Programa + Extensão)</label>
+                  <span class="setting-hint" style="display: block;">Sincroniza em tempo real os padrões aprendidos com a extensão via Bridge local.</span>
+                </div>
+                <div class="toggle-switch">
+                  <input type="checkbox" id="setting-adaptive-learning-enabled" checked>
+                  <label for="setting-adaptive-learning-enabled"></label>
+                </div>
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 16px;">
+              <div style="padding: 10px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(56, 189, 248, 0.25);">
+                <span style="display: block; font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700;">Sites de Origem Aprendidos</span>
+                <strong id="adaptive-sites-count" style="font-size: 18px; color: #38bdf8;">0</strong>
+              </div>
+              <div style="padding: 10px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(167, 139, 250, 0.25);">
+                <span style="display: block; font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700;">Hosters Mapeados</span>
+                <strong id="adaptive-hosters-count" style="font-size: 18px; color: #c084fc;">0</strong>
+              </div>
+              <div style="padding: 10px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(74, 222, 128, 0.25);">
+                <span style="display: block; font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700;">Downloads Analisados</span>
+                <strong id="adaptive-downloads-count" style="font-size: 18px; color: #4ade80;">0</strong>
+              </div>
+            </div>
+
+            <div id="adaptive-top-tags" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px;"></div>
+
+            <div style="display: flex; align-items: center; gap: 12px; margin-top: 16px; flex-wrap: wrap;">
+              <button class="btn btn-outline" id="btn-refresh-adaptive-stats" style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; font-weight: 600;">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                <span>Atualizar Painel</span>
+              </button>
+              <button class="btn btn-outline-danger" id="btn-clear-adaptive-memory" style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; font-weight: 600;">
+                <span>Limpar Memória Aprendida</span>
+              </button>
+              <span id="adaptive-learning-status" style="font-size: 12px; font-weight: 600; color: #94a3b8;"></span>
+            </div>
+          </div>
+
         </div>
       </section>
 

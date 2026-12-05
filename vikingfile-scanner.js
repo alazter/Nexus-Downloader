@@ -5,7 +5,7 @@ const { URL } = require('url');
 function isVikingFileUrl(urlStr) {
   if (!urlStr || typeof urlStr !== 'string') return false;
   const u = urlStr.toLowerCase();
-  return u.includes('vik1ngfile') || u.includes('vikingfile');
+  return u.includes('vik1ngfile') || u.includes('vikingfile') || u.includes('vik1ngf1le');
 }
 
 function parseFileSizeText(sizeText) {

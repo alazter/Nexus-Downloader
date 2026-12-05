@@ -186,25 +186,131 @@ async function scanSendFolder(folderUrl) {
   return files;
 }
 
+function decodeHtmlEntities(str) {
+  if (!str || typeof str !== 'string') return '';
+  return str
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+}
+
+function extractSendMetadataFromHtml(html) {
+  if (!html || typeof html !== 'string') return { fileName: '', sizeBytes: 0, isQuotaExceeded: false };
+
+  const isQuotaExceeded = /bigger\s+than\s+what['’]?s\s+left|left\s+of\s+your\s+[\d.]+\s*[KMGT]?B\s+for\s+the\s+last\s+24\s+hours/i.test(html);
+
+  const fnameInputMatch = html.match(/<input[^>]*name=["']fname["'][^>]*value=["']([^"']+)["']/i);
+  const modalTitleMatch = html.match(/<h6[^>]*class=["'][^"']*modal-title[^"']*["'][^>]*>([\s\S]*?)<\/h6>/i);
+  const quotaBoldMatch = html.match(/<(?:strong|b)[^>]*>([^<]{4,200})<\/(?:strong|b)>\s*is\s*([\d.]+\s*(?:TB|GB|MB|KB))/i);
+  const quotaPlainMatch = html.match(/([A-Za-z0-9][^\n<>]{3,190})\s+is\s+([\d.]+\s*(?:TB|GB|MB|KB))\s+and\s+you\s+have/i);
+  const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+
+  const rawCandidates = [
+    fnameInputMatch && fnameInputMatch[1],
+    modalTitleMatch && modalTitleMatch[1] ? modalTitleMatch[1].replace(/<[^>]+>/g, '') : '',
+    ogTitleMatch && ogTitleMatch[1],
+    titleMatch && titleMatch[1] ? titleMatch[1].replace(/<[^>]+>/g, '').replace(/\s*[-|]\s*Send\.(?:cm|now).*$/i, '').replace(/^Download\s+/i, '') : '',
+    quotaBoldMatch && quotaBoldMatch[1],
+    quotaPlainMatch && quotaPlainMatch[1]
+  ];
+
+  let fileName = '';
+  for (const raw of rawCandidates) {
+    if (!raw) continue;
+    const cleaned = decodeHtmlEntities(String(raw))
+      .replace(/\s+/g, ' ')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .trim();
+    if (
+      cleaned &&
+      cleaned.length >= 3 &&
+      !/^(?:send\.now|send\.cm|download|free|just a moment|um momento|attention required|this file is bigger|404|403|error)/i.test(cleaned) &&
+      !cleaned.endsWith('...')
+    ) {
+      fileName = cleaned;
+      break;
+    }
+  }
+
+  // Se apenas a versao truncada da pagina de cota estiver disponivel, ainda é muito melhor que send_codigo
+  if (!fileName && quotaBoldMatch && quotaBoldMatch[1]) {
+    const qClean = decodeHtmlEntities(quotaBoldMatch[1]).replace(/\.\.\.$/, '').replace(/[\\/:*?"<>|]/g, '_').trim();
+    if (qClean.length >= 4) fileName = qClean;
+  }
+
+  let sizeBytes = 0;
+  const sizeStr = (quotaBoldMatch && quotaBoldMatch[2]) || (quotaPlainMatch && quotaPlainMatch[2]) || ((html.match(/(\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB))/i) || [])[1]) || '';
+  if (sizeStr) {
+    sizeBytes = parseSizeBytes(sizeStr);
+  }
+
+  return { fileName, sizeBytes, isQuotaExceeded };
+}
+
+async function fetchHtmlWithChromiumFallback(cleanUrl) {
+  try {
+    return await fetchWithRedirects(cleanUrl);
+  } catch (nodeErr) {
+    // Fallback via pilha de rede Chromium do Electron (contorna bloqueio TLS 403 em requisicoes Node.js)
+    try {
+      const electron = require('electron');
+      if (electron && electron.app && electron.app.isReady && electron.app.isReady() && electron.session) {
+        const ses = electron.session.fromPartition('persist:nexus_hoster_solver');
+        if (ses && typeof ses.fetch === 'function') {
+          const res = await ses.fetch(cleanUrl, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-US,en;q=0.9,pt-BR;q=0.8'
+            }
+          });
+          if (res && (res.ok || res.status === 200)) {
+            return await res.text();
+          }
+        }
+      }
+    } catch (eChromium) {}
+    throw nodeErr;
+  }
+}
+
 /**
  * Escaneia um arquivo individual do Send.now / Send.cm
  */
 async function scanSendFile(fileUrl) {
   console.log('[Send Scanner] Escaneando arquivo Send:', fileUrl);
   const cleanUrl = fileUrl.trim();
-  const fileCode = cleanUrl.split('?')[0].split('/').pop() || ('file_' + Date.now());
+  let fileCode = '';
+  try {
+    const u = new URL(cleanUrl);
+    const segs = u.pathname.split('/').filter(Boolean);
+    if (segs.length >= 2 && /^(d|f)$/i.test(segs[0])) {
+      fileCode = segs[1];
+    } else if (segs.length >= 1) {
+      fileCode = segs[0];
+    }
+  } catch (e) {}
+  if (!fileCode) fileCode = cleanUrl.split('?')[0].split('/').pop() || ('file_' + Date.now());
 
-  let fileName = `Arquivo_${fileCode}`;
+  let fileName = `send_${fileCode}`;
   let sizeBytes = 0;
 
   try {
-    const html = await fetchWithRedirects(cleanUrl);
-    const titleMatch = html.match(/<h\d[^>]*>([^<]+)<\/h\d>/i) || html.match(/<title>([^<]+)<\/title>/i);
-    if (titleMatch && titleMatch[1]) {
-      fileName = titleMatch[1].replace(/-\s*Send\.(?:cm|now)/i, '').trim();
+    const html = await fetchHtmlWithChromiumFallback(cleanUrl);
+    const meta = extractSendMetadataFromHtml(html);
+    if (meta.fileName) {
+      fileName = meta.fileName;
+    }
+    if (meta.sizeBytes > 0) {
+      sizeBytes = meta.sizeBytes;
     }
   } catch (e) {
-    console.warn('[Send Scanner] Não foi possível obter HTML da página individual, usando padrão:', e.message);
+    console.warn('[Send Scanner] Não foi possível obter HTML da página individual:', e.message);
   }
 
   return [{
@@ -213,11 +319,13 @@ async function scanSendFile(fileUrl) {
     numericId: fileCode,
     name: fileName,
     size: sizeBytes,
-    sizeFormatted: formatBytes(sizeBytes),
-    relativePath: `Send_Downloads/${fileName}`,
-    folderName: 'Send_Downloads',
+    sizeFormatted: sizeBytes ? formatBytes(sizeBytes) : 'Calculando...',
+    relativePath: fileName,
+    folderName: null,
     service: 'Send',
     isHttpDirect: true,
+    isAvulso: true,
+    isSingleFile: true,
     url: cleanUrl,
     downloadUrl: cleanUrl,
     directUrl: cleanUrl,
@@ -228,41 +336,54 @@ async function scanSendFile(fileUrl) {
 }
 
 /**
- * Resolve a URL direta de um arquivo do Send (com suporte a Torbox WebDL e fallback direto)
+ * Resolve a URL direta de um arquivo do Send.
+ * REGRA ESTRITA: Se useTorbox === true, NUNCA faz fallback silencioso para o site send.now.
  */
-async function resolveSendDirectUrl(fileCode, fileUrl, torboxApiKey, useTorbox = true, onStatusUpdate = null) {
+async function resolveSendDirectUrl(fileCode, fileUrl, torboxApiKey, useTorbox = true, onStatusUpdate = null, abortSignal = null) {
   console.log(`[Send Resolver] Resolvendo link do Send: code="${fileCode}" URL="${fileUrl}" (useTorbox=${useTorbox})...`);
   const targetUrl = fileUrl || `https://send.now/${fileCode}`;
 
-  if (useTorbox && torboxApiKey) {
-    try {
-      console.log(`[Send Resolver] Tentando resolução via Torbox WebDL API...`);
-      const torboxScanner = require('./torbox-scanner');
-      const tbRes = await torboxScanner.scanTorboxLink(targetUrl, torboxApiKey);
-      if (tbRes && tbRes.length > 0) {
-        const item = tbRes[0];
-        const tbType = item.torboxType || 'webdl';
-        const tbId = item.torboxId || (item.id ? (item.id.match(/\d+/g) || [0])[0] : 0);
-        const tbFileId = item.torboxFileId !== undefined ? item.torboxFileId : 0;
-
-        console.log(`[Send Resolver] Invocando resolveTorboxDirectUrl para ${tbType} ID ${tbId}...`);
-        const tbInfo = await torboxScanner.resolveTorboxDirectUrl(
-          item.id,
-          torboxApiKey,
-          tbType,
-          tbId,
-          tbFileId,
-          onStatusUpdate
-        );
-        return {
-          directUrl: tbInfo.directUrl,
-          referer: 'https://send.now/',
-          isTorbox: true
-        };
-      }
-    } catch (e) {
-      console.warn('[Send Resolver] Resolução Torbox WebDL falhou:', e.message);
+  if (useTorbox) {
+    if (!torboxApiKey || !String(torboxApiKey).trim()) {
+      throw new Error('Chave de API do Torbox ausente. Configure sua API Key em Ajustes para baixar links do Send via Torbox.');
     }
+    console.log(`[Send Resolver] Resolvendo exclusivamente via Torbox WebDL API (fallback direto bloqueado por regra)...`);
+    const torboxScanner = require('./torbox-scanner');
+    const tbRes = await torboxScanner.scanTorboxLink(targetUrl, torboxApiKey);
+    if (!tbRes || tbRes.length === 0) {
+      throw new Error('O Torbox não retornou dados válidos para este link do Send.');
+    }
+    const item = tbRes[0];
+    const tbType = item.torboxType || 'webdl';
+    const tbId = item.torboxId || (item.id ? (item.id.match(/\d+/g) || [0])[0] : 0);
+    const tbFileId = item.torboxFileId !== undefined ? item.torboxFileId : 0;
+    const isZip = item.isZipDownload || (item.id && String(item.id).endsWith('_zip'));
+
+    console.log(`[Send Resolver] Invocando resolveTorboxDirectUrl para ${tbType} ID ${tbId}...`);
+    const tbInfo = await torboxScanner.resolveTorboxDirectUrl(
+      item.id,
+      torboxApiKey,
+      tbType,
+      tbId,
+      tbFileId,
+      onStatusUpdate,
+      isZip,
+      abortSignal
+    );
+    if (!tbInfo || !tbInfo.directUrl) {
+      throw new Error('O Torbox ainda não disponibilizou o link CDN final para este arquivo do Send.');
+    }
+    const bestName = (tbInfo.resolvedName && !/^hoster_download/i.test(tbInfo.resolvedName))
+      ? tbInfo.resolvedName
+      : (item.name && !/^hoster_download/i.test(item.name) ? item.name : null);
+    const bestSize = (tbInfo.resolvedSize && tbInfo.resolvedSize > 0) ? tbInfo.resolvedSize : (item.size || 0);
+    return {
+      directUrl: tbInfo.directUrl,
+      referer: tbInfo.referer || 'https://torbox.app/',
+      name: bestName,
+      size: bestSize,
+      isTorbox: true
+    };
   }
 
   return {

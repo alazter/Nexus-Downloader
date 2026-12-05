@@ -560,46 +560,67 @@ async function scanSmartHtmlScraper(urlStr) {
     }
 
     // C. VARREDURA GENÉRICA EM LANDING PAGES (Tags <a>, <video>, <source>, etc.)
-    const fileExtRegex = /https?:\/\/[^\s"'<>]+?\.(rar|zip|mp4|mkv|7z|iso|exe|bin|pdf|apk|tar|gz|3gp|avi|mov|flv|wmv|txt)/gi;
-    const matches = Array.from(new Set(body.match(fileExtRegex) || []));
+    const fileExtRegex = /https?:\/\/[^\s"'<>]+?\.(rar|zip|mp4|mkv|7z|iso|exe|bin|pdf|apk|tar|gz|bz2|xz|pkg|nsp|xci|dmg|deb|rpm|3gp|avi|mov|flv|wmv|webm|m4v|mp3|flac|epub|\d{3})(?:[?#][^\s"'<>]*)?/gi;
+    const rawMatches = Array.from(new Set(body.match(fileExtRegex) || []));
+    const matches = rawMatches.filter(dlUrl => {
+      const low = dlUrl.toLowerCase();
+      if (/\/(?:assets|static|images|img|css|js|fonts|icons|thumbs|thumbnails)\//.test(low)) return false;
+      if (/(?:favicon|robots\.txt|terms|privacy|policy|license|manifest|apple-touch|google-analytics|doubleclick)/.test(low)) return false;
+      return true;
+    });
 
-    if (matches.length > 0) {
+    if (matches.length > 0 && matches.length <= 50) {
       const results = [];
       matches.forEach((dlUrl, idx) => {
-        const u = new URL(dlUrl);
-        const name = path.basename(u.pathname) || `arquivo_${idx + 1}`;
-        results.push({
-          id: `scraper_${shortUrlHash(dlUrl)}`,
-          name: name,
-          size: 0,
-          downloadUrl: dlUrl,
-          directUrl: dlUrl,
-          folderName: 'Sites Genéricos',
-          relativePath: name,
-          service: 'generic'
-        });
+        try {
+          const u = new URL(dlUrl);
+          const name = decodeURIComponent(path.basename(u.pathname) || `arquivo_${idx + 1}`).replace(/[\\/:*?"<>|]/g, '_');
+          results.push({
+            id: `scraper_${shortUrlHash(dlUrl)}`,
+            name: name,
+            size: 0,
+            downloadUrl: dlUrl,
+            directUrl: dlUrl,
+            sourceUrl: urlStr,
+            originalUrl: urlStr,
+            url: dlUrl,
+            folderName: 'Sites Genéricos',
+            relativePath: name,
+            isHttpDirect: true,
+            service: 'generic'
+          });
+        } catch (eUrl) {}
       });
-      return results;
+      if (results.length > 0) return results;
     }
 
-    // D. FALLBACK DE NOME POR TÍTULO DA PÁGINA
-    const titleMatch = body.match(/<title>(.*?)<\/title>/i);
-    let titleName = titleMatch ? titleMatch[1].replace(/[-_] (turbo\.cr|megaup|vik1ngfile|1fichier|datanodes|filekeeper).*/i, '').trim() : '';
+    // D. FALLBACK DE NOME POR TÍTULO DA PÁGINA (com suporte ao motor navegador universal)
+    const titleMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    let titleName = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').replace(/[-_|]\s*(turbo\.cr|megaup|vik1ngfile|1fichier|datanodes|filekeeper|download|free file|cloud storage).*/i, '').trim() : '';
 
     const isGenericTitle = !titleName || 
-      /^(1fichier|datanodes|filekeeper|megaup|turbo|bunkr|gofile|pixeldrain|mediafire|google drive|cloud storage|free file|download|home|index|login|register|error|404)/i.test(titleName) ||
+      /^(1fichier|datanodes|filekeeper|megaup|turbo|bunkr|gofile|pixeldrain|mediafire|google drive|cloud storage|free file|download|home|index|login|register|error|404|just a moment|um momento|attention required)/i.test(titleName) ||
       titleName.toLowerCase().includes('cloud storage') ||
       titleName.toLowerCase().includes('file upload');
 
     if (titleName && !isGenericTitle) {
+      const cleanTitleName = titleName.replace(/[\\/:*?"<>|]/g, '_');
       return [{
         id: `scraper_page_${shortUrlHash(urlStr)}`,
-        name: titleName,
+        name: cleanTitleName,
         size: 0,
+        sizeFormatted: 'Calculando no Download...',
         downloadUrl: urlStr,
         directUrl: urlStr,
+        sourceUrl: urlStr,
+        originalUrl: urlStr,
+        url: urlStr,
         folderName: 'Sites Genéricos',
-        relativePath: titleName,
+        relativePath: cleanTitleName,
+        isHttpDirect: true,
+        needsBrowserFallback: true,
+        isAvulso: true,
+        isSingleFile: true,
         service: 'generic'
       }];
     }
@@ -875,13 +896,15 @@ async function scanGenericLink(urlStr, torboxApiKey = null) {
       numericId: `gen_${shortUrlHash(urlStr, 12)}`,
       name: cleanFileName,
       size: 0,
-      sizeFormatted: 'Procurando...',
+      sizeFormatted: 'Calculando no Download...',
       downloadUrl: urlStr,
       directUrl: urlStr,
       sourceUrl: urlStr,
+      originalUrl: urlStr,
       folderName: 'Sites Genéricos',
       relativePath: cleanFileName,
       isHttpDirect: true,
+      needsBrowserFallback: !isDirectBinaryFileUrl(urlStr),
       isAvulso: true,
       isSingleFile: true,
       service: 'generic',

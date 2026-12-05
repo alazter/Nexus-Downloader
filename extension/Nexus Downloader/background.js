@@ -7,6 +7,208 @@ let lastBytesTotal = 0;
 let lastSpeedCheckTime = Date.now();
 let pendingMegaUpDownloads = [];
 let megaUpTabs = new Map();
+const extensionInitiatedDownloadIds = new Set();
+const recentAutoCapturedUrls = new Map();
+
+const DEFAULT_SERVICE_ROUTING_MODES = {
+  datanodes: 'torbox_nexus',
+  '1fichier': 'torbox_nexus',
+  filekeeper: 'torbox_nexus',
+  rapidgator: 'torbox_nexus',
+  mega: 'torbox_nexus',
+  megaup: 'torbox_nexus',
+  torrent: 'torbox_nexus',
+  mediafire: 'nexus_only',
+  gdrive: 'nexus_only',
+  gofile: 'nexus_only',
+  bunkr: 'nexus_only',
+  pixeldrain: 'nexus_only',
+  terabox: 'nexus_only',
+  onedrive: 'nexus_only',
+  send: 'torbox_nexus',
+  vik1ngfile: 'nexus_only',
+  filester: 'nexus_only',
+  fileditch: 'nexus_only',
+  turbo: 'nexus_only',
+  drime: 'nexus_only',
+  multiup: 'torbox_nexus',
+  learned_hoster: 'torbox_nexus',
+  playstation: 'nexus_only'
+};
+
+let cachedLearnedHosters = [];
+let cachedLearnedOriginSites = [];
+let lastSyncedLearningVersion = 0;
+let lastSyncedTorboxServicesVersion = 0;
+let isApplyingDesktopTorboxSync = false;
+
+const DESKTOP_TORBOX_SERVICE_KEYS = [
+  'gdrive', 'bunkr', 'mediafire', 'terabox', 'vik1ngfile', 'gofile',
+  'onedrive', 'torbox', 'drime', 'turbo', 'send', 'pixeldrain',
+  'mega', '1fichier', 'rapidgator', 'filester', 'megaup', 'generic',
+  'datanodes', 'filekeeper', 'fileditch'
+];
+
+function syncTorboxServicesFromDesktop(torboxForServices, version) {
+  if (!torboxForServices || typeof torboxForServices !== 'object') return;
+  lastSyncedTorboxServicesVersion = version || Date.now();
+  chrome.storage.local.get(['serviceRoutingModes'], (res) => {
+    const currentModes = {
+      ...DEFAULT_SERVICE_ROUTING_MODES,
+      ...(res && res.serviceRoutingModes && typeof res.serviceRoutingModes === 'object' ? res.serviceRoutingModes : {})
+    };
+    let changed = false;
+    DESKTOP_TORBOX_SERVICE_KEYS.forEach((k) => {
+      if (typeof torboxForServices[k] !== 'boolean') return;
+      const extKey = k === 'torbox' ? 'torrent' : k;
+      if (currentModes[extKey] === 'disabled') return;
+      const nextStage = torboxForServices[k] ? 'torbox_nexus' : 'nexus_only';
+      if (currentModes[extKey] !== nextStage) {
+        currentModes[extKey] = nextStage;
+        changed = true;
+      }
+    });
+    if (changed) {
+      isApplyingDesktopTorboxSync = true;
+      chrome.storage.local.set({ serviceRoutingModes: currentModes }, () => {
+        setTimeout(() => { isApplyingDesktopTorboxSync = false; }, 200);
+      });
+    }
+  });
+}
+
+async function pushServiceRoutingModesToDesktop(routingModes) {
+  if (!routingModes || typeof routingModes !== 'object') return { success: false };
+  const torboxForServices = {};
+  DESKTOP_TORBOX_SERVICE_KEYS.forEach((k) => {
+    const extKey = k === 'torbox' ? 'torrent' : k;
+    const st = routingModes[extKey];
+    if (st === 'torbox_nexus') torboxForServices[k] = true;
+    else if (st === 'nexus_only') torboxForServices[k] = false;
+  });
+  if (Object.keys(torboxForServices).length === 0) return { success: false };
+  try {
+    const res = await fetch(`${BRIDGE_URL}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ torboxForServices })
+    });
+    return { success: !!res.ok };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+}
+
+const LEARNED_NON_FILE_WORDS = /^\/(?:login|signin|signup|register|logout|account|profile|settings|faq|help|support|contact|about|terms|tos|privacy|dmca|abuse|copyright|pricing|plans|premium|upgrade|affiliates?|earn|resellers?|news|blog|forum|forums|category|categories|tag|tags|search|page|wp-admin|wp-login|wp-content|wp-includes|assets|static|css|js|img|images|fonts|cdn-cgi|api)(?:\/|$|\?)/i;
+
+function extractRootDomainBg(urlOrHost) {
+  if (!urlOrHost || typeof urlOrHost !== 'string') return '';
+  let host = urlOrHost.trim().toLowerCase();
+  if (host.includes('://')) {
+    try { host = new URL(host).hostname.toLowerCase(); } catch (e) { return ''; }
+  }
+  host = host.replace(/^www\./i, '').replace(/:\d+$/, '');
+  if (!host || !host.includes('.')) return '';
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const twoPart = new Set(['co.uk', 'org.uk', 'com.br', 'net.br', 'org.br', 'co.jp', 'com.au', 'com.nz', 'com.mx']);
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (twoPart.has(lastTwo) && parts.length >= 3) return `${parts[parts.length - 3]}.${lastTwo}`;
+  return lastTwo;
+}
+
+function classifyUrlPatternBg(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const p = u.pathname || '/';
+    const s = u.search || '';
+    if (LEARNED_NON_FILE_WORDS.test(p)) return null;
+    if (/\.(?:zip|rar|7z|nsp|xci|nsz|pkg|iso|tar|gz|bz2|xz|apk|dmg|exe|msi|mp4|mkv|avi|\d{3})(?:[?#]|$)/i.test(p)) return 'direct_archive';
+    const pref = p.match(/^\/(f|d|v|u|s|dl|file|files|download|view|mirror|folder)\/([a-zA-Z0-9_-]{4,})(?:\/|$)/i);
+    if (pref) return `prefix:${pref[1].toLowerCase()}`;
+    if (/^\/(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{10,16}(?:\/|\.html?)?$/i.test(p)) return 'xfs_code';
+    if (/^\/(?=[a-zA-Z0-9_-]*\d)(?=[a-zA-Z0-9_-]*[a-zA-Z])[a-zA-Z0-9_-]{6,24}(?:\/[^/?#]+\.[a-z0-9]{2,5})?$/i.test(p)) return 'root_code';
+    if ((p === '/' || p === '') && /^\?[a-zA-Z0-9_-]{6,40}(?:&|$)/.test(s)) return 'query_code';
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function matchLearnedHosterBg(urlStr) {
+  if (!urlStr || !cachedLearnedHosters.length) return null;
+  const domain = extractRootDomainBg(urlStr);
+  if (!domain) return null;
+  const found = cachedLearnedHosters.find(h => h && h.domain === domain);
+  if (!found) return null;
+  const pat = classifyUrlPatternBg(urlStr);
+  if (!pat) return null;
+  if (Array.isArray(found.patterns) && found.patterns.length > 0) {
+    if (!found.patterns.includes(pat) && pat !== 'direct_archive') return null;
+  }
+  return found;
+}
+
+async function syncLearnedProfileFromBridge(targetVersion = 0) {
+  try {
+    const res = await fetch(`${BRIDGE_URL}/api/learning/profile`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.success) {
+      cachedLearnedHosters = Array.isArray(data.learnedHosters) ? data.learnedHosters : [];
+      cachedLearnedOriginSites = Array.isArray(data.learnedOriginSites) ? data.learnedOriginSites : [];
+      lastSyncedLearningVersion = data.version || targetVersion || 1;
+      chrome.storage.local.set({
+        nexusAdaptiveProfile: {
+          enabled: data.enabled !== false,
+          version: lastSyncedLearningVersion,
+          learnedHosters: cachedLearnedHosters,
+          learnedOriginSites: cachedLearnedOriginSites,
+          updatedAt: Date.now()
+        }
+      });
+    }
+  } catch (e) {}
+}
+
+chrome.storage.local.get(['nexusAdaptiveProfile'], (res) => {
+  if (res && res.nexusAdaptiveProfile) {
+    cachedLearnedHosters = Array.isArray(res.nexusAdaptiveProfile.learnedHosters) ? res.nexusAdaptiveProfile.learnedHosters : [];
+    cachedLearnedOriginSites = Array.isArray(res.nexusAdaptiveProfile.learnedOriginSites) ? res.nexusAdaptiveProfile.learnedOriginSites : [];
+    lastSyncedLearningVersion = res.nexusAdaptiveProfile.version || 0;
+  }
+});
+
+function resolveCanonicalServiceKey(item, fallbackUrl = '') {
+  const svc = String((item && item.service) || '').toLowerCase();
+  const u = String((item && (item.url || item.sourceUrl || item.directUrl || item.downloadUrl)) || fallbackUrl || '').toLowerCase();
+  if (svc.includes('datanodes') || u.includes('datanodes.to') || u.includes('datanodes.')) return 'datanodes';
+  if (svc.includes('1fichier') || u.includes('1fichier.com')) return '1fichier';
+  if (svc.includes('filekeeper') || u.includes('filekeeper.net') || u.includes('filekeeper.')) return 'filekeeper';
+  if (svc.includes('rapidgator') || u.includes('rapidgator') || u.includes('rg.to')) return 'rapidgator';
+  if (svc === 'mega' || u.includes('mega.nz') || u.includes('mega.co.nz') || u.includes('mega.io')) return 'mega';
+  if (svc.includes('megaup') || u.includes('megaup.net')) return 'megaup';
+  if (svc.includes('torrent') || svc.includes('torbox') || u.startsWith('magnet:?') || u.includes('.torrent')) return 'torrent';
+  if (svc.includes('mediafire') || u.includes('mediafire.com')) return 'mediafire';
+  if (svc.includes('google drive') || svc === 'gdrive' || u.includes('drive.google.com') || u.includes('docs.google.com')) return 'gdrive';
+  if (svc.includes('gofile') || u.includes('gofile.io')) return 'gofile';
+  if (svc.includes('bunkr') || u.includes('bunkr') || u.includes('balbums')) return 'bunkr';
+  if (svc.includes('pixeldrain') || u.includes('pixeldrain.com')) return 'pixeldrain';
+  if (svc.includes('terabox') || u.includes('terabox') || u.includes('1024tera') || u.includes('freeterabox') || u.includes('gibibox') || u.includes('4funbox')) return 'terabox';
+  if (svc.includes('onedrive') || u.includes('onedrive') || u.includes('1drv.ms') || u.includes('sharepoint')) return 'onedrive';
+  if (svc === 'send' || u.includes('send.cm') || u.includes('send.now') || u.includes('sendit.cloud')) return 'send';
+  if (svc.includes('vik1ng') || svc.includes('viking') || u.includes('vik1ngfile') || u.includes('vik1ngf1le') || u.includes('vikingfile')) return 'vik1ngfile';
+  if (svc.includes('filester') || u.includes('filester.') || u.includes('fsc2.cdn.cr')) return 'filester';
+  if (svc.includes('fileditch') || u.includes('fileditch') || u.includes('blehpooffileditchvids')) return 'fileditch';
+  if (svc.includes('turbo') || u.includes('turbo.cr') || u.includes('turbocdn')) return 'turbo';
+  if (svc.includes('drime') || u.includes('drime.cloud')) return 'drime';
+  if (svc.includes('multiup') || u.includes('multiup.io') || u.includes('multiup.org')) return 'multiup';
+  if (svc.includes('playstation') || u.includes('dl.playstation.net') || /\.pkg(?:[?#]|$)/i.test(u)) return 'playstation';
+  const learnedMatch = matchLearnedHosterBg(u);
+  if (learnedMatch && learnedMatch.domain) return `learned:${learnedMatch.domain}`;
+  return 'generic';
+}
 
 // Inicialização padrão de configurações
 chrome.runtime.onInstalled.addListener(() => {
@@ -46,23 +248,44 @@ chrome.storage.onChanged.addListener((changes) => {
   if (changes.downloadEngine || changes.downloadOnlyViaExtension || changes.monitoringMode) {
     syncBridgeConnectionState();
   }
+  if (changes.serviceRoutingModes && !isApplyingDesktopTorboxSync && changes.serviceRoutingModes.newValue) {
+    pushServiceRoutingModesToDesktop(changes.serviceRoutingModes.newValue);
+  }
 });
 
 // Heartbeat periódico (a cada 8 segundos) enquanto a ponte desktop estiver ativa
 setInterval(() => {
-  syncBridgeConnectionState();
+  syncBridgeConnectionState().then((res) => {
+    if (res && res.success) {
+      checkBridgeStatus();
+    }
+  });
 }, 8000);
 
 async function syncBridgeConnectionState() {
   try {
     const storage = await chrome.storage.local.get(['downloadEngine', 'downloadOnlyViaExtension', 'monitoringMode']);
     const isBridge = storage.downloadOnlyViaExtension !== true && storage.downloadEngine !== 'browser' && storage.monitoringMode !== 'disabled';
-    await fetch(`${BRIDGE_URL}/api/bridge/state`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ connected: isBridge })
-    }).catch(() => {});
-    return { success: true, isBridge };
+    let desktopReachable = false;
+    try {
+      const controller = new AbortController();
+      const tId = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch(`${BRIDGE_URL}/api/bridge/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connected: isBridge }),
+        signal: controller.signal
+      });
+      clearTimeout(tId);
+      desktopReachable = !!res.ok;
+    } catch (eNet) {
+      desktopReachable = false;
+    }
+    chrome.storage.local.set({
+      bridgeDesktopOnline: desktopReachable,
+      bridgeDesktopOnlineAt: Date.now()
+    });
+    return { success: desktopReachable, isBridge };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -90,6 +313,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.action === 'SYNC_TORBOX_SERVICES_TO_DESKTOP') {
+    pushServiceRoutingModesToDesktop(message.serviceRoutingModes).then(sendResponse);
+    return true;
+  }
+
+  if (message.action === 'REPORT_HANDOFF_QUOTA_BLOCK') {
+    fetch(`${BRIDGE_URL}/api/handoff/fail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(message.payload || {})
+    })
+      .then(r => r.json())
+      .then(sendResponse)
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
   if (message.action === 'CHECK_BRIDGE_STATUS') {
     checkBridgeStatus().then(sendResponse);
     return true;
@@ -103,6 +343,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'START_DOWNLOAD') {
     const targetTabId = message.tabId || (sender && sender.tab ? sender.tab.id : null);
     dispatchDownload(message.items, targetTabId)
+      .then(result => sendResponse(result));
+    return true;
+  }
+
+  if (message.action === 'AUTO_CAPTURE_ITEMS') {
+    const targetTabId = message.tabId || (sender && sender.tab ? sender.tab.id : null);
+    handleAutoCaptureItems(message.items, targetTabId)
       .then(result => sendResponse(result));
     return true;
   }
@@ -176,27 +423,161 @@ async function checkBridgeStatus() {
     clearTimeout(timeoutId);
     if (res.ok) {
       const data = await res.json();
+      const statePatch = {
+        bridgeDesktopOnline: true,
+        bridgeDesktopOnlineAt: Date.now()
+      };
       if (data && data.torboxConfigured !== undefined) {
-        chrome.storage.local.set({
-          bridgeTorboxConfigured: !!data.torboxConfigured,
-          bridgeTorboxKeyMasked: data.torboxKeyMasked || ''
-        });
+        statePatch.bridgeTorboxConfigured = !!data.torboxConfigured;
+        statePatch.bridgeTorboxKeyMasked = data.torboxKeyMasked || '';
       }
+      if (data && data.torboxForServices && typeof data.torboxForServices === 'object') {
+        const srvVersion = data.torboxServicesVersion || 1;
+        if (lastSyncedTorboxServicesVersion === 0 || srvVersion !== lastSyncedTorboxServicesVersion) {
+          syncTorboxServicesFromDesktop(data.torboxForServices, srvVersion);
+        }
+      }
+      if (data && data.learningVersion && (data.learningVersion !== lastSyncedLearningVersion || cachedLearnedHosters.length === 0)) {
+        syncLearnedProfileFromBridge(data.learningVersion);
+      }
+      chrome.storage.local.set(statePatch);
       return { connected: true, data };
     }
   } catch (e) {
     // Desktop bridge offline
   }
+  chrome.storage.local.set({
+    bridgeDesktopOnline: false,
+    bridgeDesktopOnlineAt: Date.now()
+  });
   return { connected: false, data: null };
+}
+
+// Captura e download automático: atua SOMENTE quando o Nexus Desktop estiver aberto no PC
+async function handleAutoCaptureItems(items, tabId, options = {}) {
+  if (!Array.isArray(items) || items.length === 0) return { success: false, skipped: true };
+
+  const storage = await chrome.storage.local.get([
+    'autoCaptureEnabled',
+    'serviceRoutingModes',
+    'monitoringMode',
+    'telemetryEnabled'
+  ]);
+
+  if (storage.autoCaptureEnabled !== true || storage.monitoringMode === 'disabled') {
+    return { success: false, skipped: true, reason: 'disabled' };
+  }
+
+  // Regra obrigatoria: se o Nexus Desktop nao estiver aberto/conectado, NAO captura nem baixa automaticamente
+  if (!options.preverifiedBridge) {
+    const bridgeCheck = await checkBridgeStatus();
+    if (!bridgeCheck || !bridgeCheck.connected) {
+      return { success: false, offline: true, skipped: true };
+    }
+  }
+
+  const routingModes = {
+    ...DEFAULT_SERVICE_ROUTING_MODES,
+    ...(storage.serviceRoutingModes && typeof storage.serviceRoutingModes === 'object' ? storage.serviceRoutingModes : {})
+  };
+
+  const now = Date.now();
+  for (const [k, ts] of recentAutoCapturedUrls.entries()) {
+    if (now - ts > 15 * 1000) recentAutoCapturedUrls.delete(k);
+  }
+
+  const eligibleItems = [];
+  for (const rawItem of items) {
+    const itemUrl = rawItem.url || rawItem.sourceUrl || rawItem.directUrl || rawItem.downloadUrl || '';
+    if (!itemUrl) continue;
+    const svcKey = resolveCanonicalServiceKey(rawItem, itemUrl);
+
+    // Captura automatica atua ESTRITAMENTE em sites suportados + DataNodes (nunca sites externos genericos como iloveimg.com)
+    if (!svcKey || svcKey === 'generic') continue;
+
+    const stage = routingModes[svcKey] || (String(svcKey).startsWith('learned:') ? 'torbox_nexus' : 'nexus_only');
+
+    // Estagio 3: nao captura arquivos desse site
+    if (stage === 'disabled') continue;
+
+    const dedupeKey = `${svcKey}::${itemUrl}`;
+    if (recentAutoCapturedUrls.has(dedupeKey)) continue;
+    recentAutoCapturedUrls.set(dedupeKey, now);
+
+    eligibleItems.push({
+      ...rawItem,
+      routingMode: stage,
+      autoCaptured: true
+    });
+  }
+
+  if (eligibleItems.length === 0) {
+    return { success: false, skipped: true, reason: 'filtered_or_duplicate' };
+  }
+
+  try {
+    const response = await fetch(`${BRIDGE_URL}/api/queue/add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: eligibleItems,
+        sourceTabId: tabId,
+        telemetryEnabled: storage.telemetryEnabled,
+        autoStart: true
+      })
+    });
+
+    if (response.ok) {
+      const resJson = await response.json();
+      if (tabId) {
+        chrome.tabs.sendMessage(tabId, {
+          action: 'DOWNLOAD_STARTED',
+          itemsCount: eligibleItems.length,
+          engine: 'bridge',
+          autoCaptured: true,
+          items: eligibleItems.map((it, idx) => ({
+            id: it.id || idx,
+            name: it.filename || it.name || 'arquivo',
+            status: 'downloading',
+            progress: 0,
+            speed: '',
+            size: it.size || 0,
+            service: it.service || 'Web',
+            type: it.type || '.Arquivo',
+            routingMode: it.routingMode
+          }))
+        }).catch(() => {});
+        startBridgePolling(tabId, eligibleItems);
+      }
+      return { success: true, count: eligibleItems.length, items: eligibleItems, data: resJson };
+    }
+  } catch (err) {
+    console.warn('[Background AutoCapture] Erro ao enviar lote automatico para o Nexus Desktop:', err.message);
+  }
+  return { success: false, error: 'Falha ao enviar para o Nexus Desktop' };
 }
 
 // Disparo de Download (Bridge Desktop vs Motor do Navegador)
 async function dispatchDownload(items, tabId) {
   if (!items || !items.length) return { success: false, error: 'Nenhum item' };
 
-  const storage = await chrome.storage.local.get(['downloadEngine', 'downloadOnlyViaExtension', 'torboxApiKey', 'telemetryEnabled']);
+  const storage = await chrome.storage.local.get(['downloadEngine', 'downloadOnlyViaExtension', 'torboxApiKey', 'telemetryEnabled', 'serviceRoutingModes']);
   const isOnlyExtension = storage.downloadOnlyViaExtension === true;
   const engine = isOnlyExtension ? 'browser' : (storage.downloadEngine || 'bridge');
+  const routingModes = {
+    ...DEFAULT_SERVICE_ROUTING_MODES,
+    ...(storage.serviceRoutingModes && typeof storage.serviceRoutingModes === 'object' ? storage.serviceRoutingModes : {})
+  };
+
+  const enrichedItems = items.map(it => {
+    if (it.routingMode) return it;
+    const svcKey = resolveCanonicalServiceKey(it, it.url || it.sourceUrl || it.directUrl || '');
+    const stage = routingModes[svcKey];
+    if (stage === 'torbox_nexus' || stage === 'nexus_only') {
+      return { ...it, routingMode: stage };
+    }
+    return it;
+  });
 
   // Modo 1: Enviar para o Desktop via Bridge Server se engine === 'bridge'
   if (engine === 'bridge') {
@@ -207,7 +588,7 @@ async function dispatchDownload(items, tabId) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            items: items,
+            items: enrichedItems,
             sourceTabId: tabId,
             telemetryEnabled: storage.telemetryEnabled
           })
@@ -1156,7 +1537,10 @@ async function startBrowserDownload(items, tabId) {
       const downloadId = await new Promise((resolve, reject) => {
         chrome.downloads.download(dlOptions, (id) => {
           if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
-          else resolve(id);
+          else {
+            if (id !== undefined && id !== null) extensionInitiatedDownloadIds.add(id);
+            resolve(id);
+          }
         });
       });
 
@@ -1304,9 +1688,323 @@ function trackBrowserDownloads(ids, tabId, totalItems) {
   }, 800);
 }
 
-// Listener para capturar downloads iniciados no navegador (ex: MegaUp via Turnstile)
+function isSupportedAutoCaptureTabUrl(href) {
+  if (!href || typeof href !== 'string' || !href.startsWith('http')) return false;
+  try {
+    const u = new URL(href);
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname || '';
+    const isXfsFileCode = (pathStr) => /^\/(?:d\/|f\/)?(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{10,16}(?:\/|$)/i.test(pathStr);
+    if ((h.includes('send.now') || h.includes('send.cm') || h.includes('sendit.cloud')) && isXfsFileCode(p)) return true;
+    if (h.includes('datanodes.to') && isXfsFileCode(p)) return true;
+    if (h.includes('filekeeper.net') && isXfsFileCode(p)) return true;
+    if (h.includes('1fichier.com') && u.search.length > 4) return true;
+    if ((h.includes('rapidgator.') || h === 'rg.to') && /\/file\/[a-z0-9]+/i.test(p)) return true;
+    if (h.includes('megaup.net') && /^\/[a-z0-9_-]{4,}/i.test(p) && !/^\/(login|register|account|faq|terms|privacy|contact|support)\b/i.test(p)) return true;
+    if (h.includes('mediafire.com') && /\/(file|file_premium|download)\//i.test(p)) return true;
+    if (h.includes('pixeldrain.com') && /\/u\//i.test(p)) return true;
+    if ((h.includes('vik1ngfile') || h.includes('vik1ngf1le') || h.includes('vikingfile')) && /\/(f|d)\//i.test(p)) return true;
+    if (h.includes('filester.') && /\/d\//i.test(p)) return true;
+    if ((h.includes('multiup.io') || h.includes('multiup.org')) && /\/(?:(?:fr|en)\/)?(?:(?:mirror|download|project)\/)?[a-f0-9]{32}/i.test(p)) return true;
+    if (matchLearnedHosterBg(urlStr)) return true;
+  } catch (e) {}
+  return false;
+}
+
+const autoClosingTabIds = new Set();
+const processingAutoCaptureTabs = new Set();
+
+// Captura instantanea em abas abertas via target="_blank", redirecionamento ou JS (ex: send.now, datanodes, 1fichier)
+// Fecha a aba redundante automaticamente apos enviar ao Nexus Desktop (somente quando o Nexus estiver aberto e nao for handoff manual)
+async function tryAutoCaptureTab(tabId, candidateUrl, openerTabId = null) {
+  if (!tabId || !candidateUrl || !isSupportedAutoCaptureTabUrl(candidateUrl)) return;
+  if (autoClosingTabIds.has(tabId) || processingAutoCaptureTabs.has(tabId)) return;
+
+  processingAutoCaptureTabs.add(tabId);
+  setTimeout(() => processingAutoCaptureTabs.delete(tabId), 4000);
+
+  try {
+    const storage = await chrome.storage.local.get(['autoCaptureEnabled', 'serviceRoutingModes', 'monitoringMode']);
+    if (storage.autoCaptureEnabled !== true || storage.monitoringMode === 'disabled') return;
+
+    const svcKey = resolveCanonicalServiceKey(null, candidateUrl);
+    if (!svcKey || svcKey === 'generic') return;
+
+    const routingModes = {
+      ...DEFAULT_SERVICE_ROUTING_MODES,
+      ...(storage.serviceRoutingModes && typeof storage.serviceRoutingModes === 'object' ? storage.serviceRoutingModes : {})
+    };
+    const stage = routingModes[svcKey] || (String(svcKey).startsWith('learned:') ? 'torbox_nexus' : 'nexus_only');
+    if (stage === 'disabled') return;
+
+    // Confirma ao vivo se o Nexus Desktop esta aberto e checa handoffs em paralelo (minima latencia)
+    const [bridgeCheck, handoffData] = await Promise.all([
+      checkBridgeStatus(),
+      fetch(`${BRIDGE_URL}/api/handoff/pending`).then(r => r.ok ? r.json() : null).catch(() => null)
+    ]);
+    if (!bridgeCheck || !bridgeCheck.connected) return;
+
+    // Nunca fecha abas abertas pelo proprio Nexus para verificacao manual (handoff pendente)
+    const handoffs = (handoffData && Array.isArray(handoffData.handoffs)) ? handoffData.handoffs : [];
+    const urlLower = candidateUrl.toLowerCase();
+    const isHandoffTab = handoffs.some(h => {
+      const root = String(h.host || '').toLowerCase().split('.').slice(-2).join('.');
+      return root && root.length >= 4 && urlLower.includes(root);
+    });
+    if (isHandoffTab) return;
+
+    // Remove fragmento (#qr etc.) da URL e gera nome inicial limpo (sem "?codigo&af=..." e sem ".html" de links Rapidgator)
+    const cleanUrl = candidateUrl.split('#')[0];
+    let shortCode = '';
+    let exactUrlFileName = '';
+    try {
+      const parsedU = new URL(cleanUrl);
+      if (svcKey === '1fichier' && parsedU.search) {
+        shortCode = parsedU.search.replace(/^\?/, '').split('&')[0].replace(/[^a-zA-Z0-9_-]/g, '');
+      } else if (svcKey === 'rapidgator') {
+        const rgM = parsedU.pathname.match(/\/file\/([a-zA-Z0-9]{6,40})(?:\/([^/?#]+))?/i);
+        if (rgM) {
+          shortCode = rgM[1].toLowerCase();
+          if (rgM[2]) {
+            try { exactUrlFileName = decodeURIComponent(rgM[2]); } catch (e) { exactUrlFileName = rgM[2]; }
+            exactUrlFileName = exactUrlFileName.replace(/\.html?$/i, '').trim();
+          }
+        }
+      } else {
+        shortCode = (parsedU.pathname.split('/').filter(Boolean).pop() || '').replace(/[^a-zA-Z0-9._-]/g, '');
+      }
+    } catch (eU) {}
+    const learnedMeta = String(svcKey).startsWith('learned:') ? matchLearnedHosterBg(cleanUrl) : null;
+    const svcDisplay = svcKey === 'send'
+      ? 'Send'
+      : (svcKey === 'datanodes'
+        ? 'DataNodes'
+        : (svcKey === '1fichier'
+          ? '1Fichier'
+          : (svcKey === 'rapidgator'
+            ? 'Rapidgator'
+            : (learnedMeta && learnedMeta.displayName ? learnedMeta.displayName : svcKey))));
+
+    let openerCleanTitle = '';
+    let openerRawUrl = '';
+    let openerRawTitle = '';
+    try {
+      const tabInfoEarly = await chrome.tabs.get(tabId).catch(() => null);
+      const earlyOpenerId = openerTabId || (tabInfoEarly && tabInfoEarly.openerTabId) || null;
+      if (earlyOpenerId) {
+        const openerTab = await chrome.tabs.get(earlyOpenerId).catch(() => null);
+        if (openerTab) {
+          openerRawUrl = openerTab.url || '';
+          openerRawTitle = openerTab.title || '';
+        }
+        if (openerTab && openerTab.title) {
+          let baseOpenerTitle = String(openerTab.title);
+          const openerRoot = extractRootDomainBg(openerRawUrl);
+          const learnedSite = openerRoot ? cachedLearnedOriginSites.find(s => s && s.domain === openerRoot) : null;
+          if (learnedSite && Array.isArray(learnedSite.titleSuffixes)) {
+            for (const sfx of learnedSite.titleSuffixes) {
+              if (sfx && baseOpenerTitle.toLowerCase().endsWith(sfx.toLowerCase())) {
+                baseOpenerTitle = baseOpenerTitle.slice(0, baseOpenerTitle.length - sfx.length).trim();
+              }
+            }
+          }
+          openerCleanTitle = baseOpenerTitle
+            .replace(/\s*[\|\-–—]\s*(nswvault|nxbrew|ziperto|nsw2u|switch|rom|download|free|direct|links?|1fichier|rapidgator|send\.now|send\.cm|datanodes).*$/i, '')
+            .replace(/[\\/:*?"<>|]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 85);
+        }
+      }
+    } catch (eOp) {}
+
+    const initialName = (exactUrlFileName && /\.[a-z0-9]{2,5}$/i.test(exactUrlFileName))
+      ? exactUrlFileName
+      : (openerCleanTitle
+        ? `${openerCleanTitle} (${shortCode || Date.now()})`
+        : `${svcDisplay}_${shortCode || Date.now()}`);
+
+    const item = {
+      url: cleanUrl,
+      sourceUrl: cleanUrl,
+      originalUrl: cleanUrl,
+      directUrl: cleanUrl,
+      downloadUrl: cleanUrl,
+      originPageUrl: openerRawUrl || null,
+      originPageTitle: openerRawTitle || null,
+      filename: initialName,
+      folderName: openerCleanTitle || null,
+      service: svcDisplay,
+      type: '.Arquivo',
+      routingMode: stage
+    };
+
+    const capRes = await handleAutoCaptureItems([item], tabId, { preverifiedBridge: true });
+    const alreadyCapturedRecently = capRes && capRes.reason === 'filtered_or_duplicate';
+    if ((capRes && capRes.success) || alreadyCapturedRecently) {
+      // Fecha a aba redundante apenas se houver mais de 1 aba aberta na janela
+      try {
+        const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+        const resolvedOpenerId = openerTabId || (tabInfo && tabInfo.openerTabId) || null;
+        if (tabInfo && tabInfo.windowId !== undefined) {
+          const winTabs = await chrome.tabs.query({ windowId: tabInfo.windowId });
+          if (winTabs && winTabs.length > 1) {
+            autoClosingTabIds.add(tabId);
+            setTimeout(() => autoClosingTabIds.delete(tabId), 5000);
+            chrome.tabs.remove(tabId, () => {
+              if (chrome.runtime.lastError) {}
+            });
+          }
+        }
+        // Notifica a aba de origem com toast discreto confirmando a captura
+        if (resolvedOpenerId && capRes && capRes.success) {
+          chrome.tabs.sendMessage(resolvedOpenerId, {
+            action: 'SHOW_AUTO_CAPTURE_TOAST',
+            count: 1,
+            stage,
+            sampleName: item.filename
+          }).catch(() => {});
+        }
+      } catch (eRm) {}
+    }
+  } catch (err) {}
+}
+
+if (chrome.webNavigation && chrome.webNavigation.onBeforeNavigate) {
+  chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+    if (!details || details.frameId !== 0 || !details.tabId || !details.url) return;
+    if (isSupportedAutoCaptureTabUrl(details.url)) {
+      tryAutoCaptureTab(details.tabId, details.url, null);
+    }
+  });
+}
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!tab || !tab.id) return;
+  const candidateUrl = tab.pendingUrl || tab.url || '';
+  if (candidateUrl && isSupportedAutoCaptureTabUrl(candidateUrl)) {
+    tryAutoCaptureTab(tab.id, candidateUrl, tab.openerTabId || null);
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const candidateUrl = changeInfo.url || (tab && (tab.pendingUrl || tab.url)) || '';
+  if (!candidateUrl || !isSupportedAutoCaptureTabUrl(candidateUrl)) return;
+  if (changeInfo.url || changeInfo.status === 'loading' || changeInfo.status === 'complete') {
+    tryAutoCaptureTab(tabId, candidateUrl, tab ? tab.openerTabId : null);
+  }
+});
+
+// Listener para capturar downloads iniciados no navegador (ex: DataNodes, sites com verificacao, MegaUp)
 chrome.downloads.onCreated.addListener((downloadItem) => {
   console.log('[Background onCreated] Download nativo detectado:', downloadItem.id, downloadItem.url, downloadItem.filename);
+
+  const dlUrl = downloadItem.finalUrl || downloadItem.url || '';
+  if (dlUrl && dlUrl.startsWith('http') && !extensionInitiatedDownloadIds.has(downloadItem.id)) {
+    (async () => {
+      try {
+        const hRes = await fetch(`${BRIDGE_URL}/api/handoff/pending`);
+        if (!hRes.ok) return;
+        const hData = await hRes.json();
+        const handoffs = (hData && Array.isArray(hData.handoffs)) ? hData.handoffs : [];
+
+        // Envia sinal de aprendizado adaptativo quando o navegador inicia download de arquivo real a partir de um hoster
+        if (downloadItem.referrer && downloadItem.referrer.startsWith('http') && (downloadItem.totalBytes > 102400 || /\.(?:zip|rar|7z|nsp|xci|nsz|pkg|iso|mp4|mkv|exe|msi|\d{3})(?:[?#]|$)/i.test(dlUrl))) {
+          fetch(`${BRIDGE_URL}/api/learning/event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              type: 'browser_download',
+              referrer: downloadItem.referrer,
+              finalDirectUrl: dlUrl,
+              success: true
+            })
+          }).catch(() => {});
+        }
+
+        if (handoffs.length === 0) return;
+
+        const refLower = String(downloadItem.referrer || '').toLowerCase();
+        const urlLower = dlUrl.toLowerCase();
+        let activeTabUrl = '';
+        try {
+          const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+          if (tabs && tabs[0] && tabs[0].url) activeTabUrl = tabs[0].url.toLowerCase();
+        } catch (eTab) {}
+
+        // Correspondencia estrita por dominio do handoff pendente (nunca interceptar downloads de outros sites como iloveimg.com)
+        const matchedHandoff = handoffs.find(h => {
+          const hHost = String(h.host || '').toLowerCase();
+          if (!hHost) return false;
+          const root = hHost.split('.').slice(-2).join('.');
+          if (!root || root.length < 4) return false;
+          return (refLower && refLower.includes(root)) ||
+                 (urlLower && urlLower.includes(root)) ||
+                 (activeTabUrl && activeTabUrl.includes(root));
+        }) || null;
+
+        if (!matchedHandoff) return;
+
+        // Pausa o download nativo do navegador enquanto transfere para o Nexus Desktop
+        try { await new Promise(r => chrome.downloads.pause(downloadItem.id, r)); } catch (eP) {}
+
+        let cookieHeader = '';
+        try {
+          if (chrome.cookies && typeof chrome.cookies.getAll === 'function') {
+            const cookieMap = new Map();
+            const c1 = await chrome.cookies.getAll({ url: dlUrl }).catch(() => []);
+            for (const c of (c1 || [])) cookieMap.set(c.name, c.value);
+            if (downloadItem.referrer && downloadItem.referrer.startsWith('http')) {
+              const c2 = await chrome.cookies.getAll({ url: downloadItem.referrer }).catch(() => []);
+              for (const c of (c2 || [])) {
+                if (!cookieMap.has(c.name)) cookieMap.set(c.name, c.value);
+              }
+            }
+            cookieHeader = Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+          }
+        } catch (eCk) {}
+
+        let rawFilename = downloadItem.filename || '';
+        if (!rawFilename) {
+          try {
+            const searched = await new Promise(r => chrome.downloads.search({ id: downloadItem.id }, r));
+            if (searched && searched[0] && searched[0].filename) rawFilename = searched[0].filename;
+          } catch (eS) {}
+        }
+        const baseFilename = rawFilename ? rawFilename.split(/[/\\]/).pop() : getFilenameFromUrl(dlUrl);
+        const cleanName = sanitizeDownloadFilename(baseFilename) || '';
+
+        const completeRes = await fetch(`${BRIDGE_URL}/api/handoff/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            handoffId: matchedHandoff.id,
+            directUrl: dlUrl,
+            filename: cleanName,
+            totalBytes: downloadItem.totalBytes > 0 ? downloadItem.totalBytes : 0,
+            referrer: downloadItem.referrer || activeTabUrl || matchedHandoff.targetUrl || '',
+            cookieHeader,
+            userAgent: navigator.userAgent || ''
+          })
+        });
+
+        if (completeRes.ok) {
+          const cData = await completeRes.json();
+          if (cData && cData.matched) {
+            console.log('[Background Handoff] Download transferido para o Nexus Desktop:', cleanName || dlUrl);
+            chrome.downloads.cancel(downloadItem.id, () => {
+              chrome.downloads.erase({ id: downloadItem.id }, () => {});
+            });
+            return;
+          }
+        }
+
+        try { chrome.downloads.resume(downloadItem.id, () => {}); } catch (eR) {}
+      } catch (err) {
+        try { chrome.downloads.resume(downloadItem.id, () => {}); } catch (eR) {}
+      }
+    })();
+  }
 
   const isMegaUp = (downloadItem.url && (downloadItem.url.includes('megaup.net') || downloadItem.url.includes('megaupdownup.org'))) ||
                    (downloadItem.referrer && (downloadItem.referrer.includes('megaup.net') || downloadItem.referrer.includes('megaupdownup.org'))) ||
