@@ -1353,6 +1353,67 @@
 
     // 2. Scanner Autônomo Client-Side para Bunkr (Adaptado da versão Portable Desktop)
     if (host.includes('bunkr') || host.includes('bunkrr') || host.includes('balbums')) {
+      // 2.1 Arquivo individual Bunkr (/f/slug, /v/slug, /i/slug, /d/slug)
+      const singleBunkrMatch = window.location.pathname.match(/^\/(?:f|v|i|d)\/([a-zA-Z0-9_-]+)/i);
+      if (singleBunkrMatch && singleBunkrMatch[1]) {
+        const slug = singleBunkrMatch[1];
+        const canonicalBunkrUrl = window.location.href.split('#')[0];
+        if (!seenUrls.has(canonicalBunkrUrl)) {
+          seenUrls.add(canonicalBunkrUrl);
+          const h1El = document.querySelector('h1');
+          let singleName = h1El ? (h1El.innerText || '').trim() : '';
+          if (!singleName || singleName === 'Bunkr') {
+            singleName = (document.title || '')
+              .replace(/^Download\s+/i, '')
+              .replace(/\s*(?:-|\|)\s*Bunkr.*$/i, '')
+              .trim();
+          }
+          if (!singleName || singleName === 'Bunkr') {
+            singleName = `bunkr_${slug}.mp4`;
+          }
+
+          let numericId = null;
+          const trackerEl = document.querySelector('#fileTracker[data-file-id], [data-file-id], [data-id]');
+          if (trackerEl) {
+            numericId = trackerEl.getAttribute('data-file-id') || trackerEl.getAttribute('data-id') || null;
+          }
+          if (!numericId) {
+            const dlLink = document.querySelector('a[href*="dl.bunkr"][href*="/file/"]');
+            const dlM = dlLink && dlLink.href ? dlLink.href.match(/\/file\/(\d+)/i) : null;
+            if (dlM && dlM[1]) numericId = dlM[1];
+          }
+
+          let singleSizeBytes = 0;
+          const sizeContainer = (h1El && h1El.parentElement) ? h1El.parentElement : document.body;
+          const sizeTxt = sizeContainer ? (sizeContainer.innerText || '').match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|Bytes)/i) : null;
+          if (sizeTxt) {
+            const val = parseFloat(sizeTxt[1]);
+            const unit = sizeTxt[2].toUpperCase();
+            if (unit === 'TB') singleSizeBytes = Math.round(val * 1024 * 1024 * 1024 * 1024);
+            else if (unit === 'GB') singleSizeBytes = Math.round(val * 1024 * 1024 * 1024);
+            else if (unit === 'MB') singleSizeBytes = Math.round(val * 1024 * 1024);
+            else if (unit === 'KB') singleSizeBytes = Math.round(val * 1024);
+            else singleSizeBytes = Math.round(val);
+          }
+
+          found.push({
+            id: `bunkr_${slug}`,
+            fileId: slug,
+            bunkrSlug: slug,
+            numericId: numericId,
+            url: canonicalBunkrUrl,
+            sourceUrl: canonicalBunkrUrl,
+            originalUrl: canonicalBunkrUrl,
+            filename: singleName,
+            name: singleName,
+            size: singleSizeBytes,
+            sizeFormatted: singleSizeBytes ? formatBytes(singleSizeBytes) : '',
+            service: 'Bunkr',
+            type: getFileType(singleName)
+          });
+        }
+      }
+
       const bunkrLinks = document.querySelectorAll('a[href*="/v/"], a[href*="/f/"], a[href*="/i/"], a[href*="/d/"]');
       bunkrLinks.forEach(a => {
         if (a.href && !seenUrls.has(a.href)) {

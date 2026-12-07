@@ -125,9 +125,13 @@ async function getBunkrFileDetails(fileId, folderName, baseDomain = 'https://bun
 
     // Extrai o nome do arquivo
     let filename = `bunkr_${fileId}`;
-    const titleMatch = html.match(/<h1[^>]*>(.*?)<\/h1>/i) || html.match(/<title>(.*?)<\/title>/i);
+    const titleMatch = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || html.match(/<title>([\s\S]*?)<\/title>/i);
     if (titleMatch && titleMatch[1]) {
-      let cleanTitle = titleMatch[1].replace(/Download /i, '').replace(/ - Bunkr.*/i, '').trim();
+      let cleanTitle = titleMatch[1]
+        .replace(/<[^>]+>/g, '')
+        .replace(/^Download\s+/i, '')
+        .replace(/\s*(?:-|\|)\s*Bunkr.*$/i, '')
+        .trim();
       if (cleanTitle && cleanTitle !== 'Bunkr') {
         filename = cleanTitle;
       }
@@ -135,18 +139,22 @@ async function getBunkrFileDetails(fileId, folderName, baseDomain = 'https://bun
 
     // Extrai o ID numérico do botão de download ou meta tag
     let numericId = null;
-    const dlBtnMatch = html.match(/data-id="(\d+)"/i) || html.match(/href="https:\/\/dl\.bunkr\.[^/]+\/file\/(\d+)"/i);
+    const dlBtnMatch = html.match(/data-file-id="(\d+)"/i) ||
+                       html.match(/data-id="(\d+)"/i) ||
+                       html.match(/href="https:\/\/dl\.bunkr\.[^/]+\/file\/(\d+)"/i);
     if (dlBtnMatch) {
       numericId = dlBtnMatch[1];
     }
 
-    // Tenta obter o tamanho do arquivo
+    // Tenta obter o tamanho real do arquivo (prioriza o elemento logo apos o titulo h1)
     let sizeInBytes = 0;
-    const sizeMatch = html.match(/(\d+(?:\.\d+)?)\s*(MB|GB|KB|Bytes)/i);
+    const sizeMatch = html.match(/<h1[^>]*>[\s\S]*?<\/h1>[\s\S]{0,400}?(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|Bytes)/i) ||
+                      html.match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|Bytes)/i);
     if (sizeMatch) {
       const val = parseFloat(sizeMatch[1]);
       const unit = sizeMatch[2].toUpperCase();
-      if (unit === 'GB') sizeInBytes = Math.round(val * 1024 * 1024 * 1024);
+      if (unit === 'TB') sizeInBytes = Math.round(val * 1024 * 1024 * 1024 * 1024);
+      else if (unit === 'GB') sizeInBytes = Math.round(val * 1024 * 1024 * 1024);
       else if (unit === 'MB') sizeInBytes = Math.round(val * 1024 * 1024);
       else if (unit === 'KB') sizeInBytes = Math.round(val * 1024);
       else sizeInBytes = Math.round(val);
@@ -230,9 +238,13 @@ async function resolveBunkrDirectUrl(numericId, fileId, pageUrlInput) {
           if (fileIdMatch && fileIdMatch[1]) {
             dataFileId = fileIdMatch[1];
           }
-          const titleMatch = html.match(/<h1[^>]*>(.*?)<\/h1>/i) || html.match(/<title>(.*?)<\/title>/i);
+          const titleMatch = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || html.match(/<title>([\s\S]*?)<\/title>/i);
           if (titleMatch && titleMatch[1]) {
-            let cleanTitle = titleMatch[1].replace(/Download /i, '').replace(/ - Bunkr.*/i, '').trim();
+            let cleanTitle = titleMatch[1]
+              .replace(/<[^>]+>/g, '')
+              .replace(/^Download\s+/i, '')
+              .replace(/\s*(?:-|\|)\s*Bunkr.*$/i, '')
+              .trim();
             if (cleanTitle && cleanTitle !== 'Bunkr') {
               originalName = cleanTitle;
             }
@@ -313,6 +325,9 @@ async function resolveBunkrDirectUrl(numericId, fileId, pageUrlInput) {
         name: originalName || undefined
       };
     } catch (eSign) {
+      if (eSign && (eSign.code === 'EPROTO' || (eSign.message && eSign.message.includes('WRONG_VERSION_NUMBER')))) {
+        console.warn('[Bunkr Resolver] Assinatura glb-apisign.cdn.cr bloqueada por TLS/EPROTO (possivel Protecao Web do Malwarebytes em *.cdn.cr):', eSign.message);
+      }
       return {
         directUrl: baseUrl,
         cookieHeader: '',

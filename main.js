@@ -1193,6 +1193,38 @@ app.whenReady().then(() => {
               const bunkrMatch = rawItemUrl.match(/\/(?:f|v|i|d)\/([a-zA-Z0-9_-]+)/i);
               fileId = item.bunkrSlug || item.fileId || (bunkrMatch ? bunkrMatch[1] : null);
               if (!itemId && fileId) itemId = `bunkr_${fileId}`;
+              const cleanBunkrNm = String(item.filename || item.name || '')
+                .replace(/\s*(?:-|\|)\s*Bunkr.*$/i, '')
+                .replace(/^Download\s+/i, '')
+                .trim();
+              if (cleanBunkrNm) {
+                item.filename = cleanBunkrNm;
+                item.name = cleanBunkrNm;
+              }
+              if (item.folderName && /\s*(?:-|\|)\s*Bunkr/i.test(String(item.folderName))) {
+                item.folderName = null;
+              }
+              if (fileId && rawItemUrl && (!item.size || item.size < 16384 || !resolvedNumericId || !cleanBunkrNm || isPlaceholderFilename(cleanBunkrNm))) {
+                try {
+                  const bkScanned = await scanBunkrLink(rawItemUrl);
+                  if (bkScanned && bkScanned[0]) {
+                    const bkFirst = bkScanned[0];
+                    if (bkFirst.name && !isPlaceholderFilename(bkFirst.name)) {
+                      item.filename = bkFirst.name;
+                      item.name = bkFirst.name;
+                    }
+                    if (bkFirst.size && bkFirst.size > (item.size || 0)) {
+                      item.size = bkFirst.size;
+                      item.sizeFormatted = bkFirst.sizeFormatted || formatBytes(bkFirst.size);
+                    }
+                    if (bkFirst.numericId && !resolvedNumericId) {
+                      resolvedNumericId = bkFirst.numericId;
+                    }
+                  }
+                } catch (eBkEnrich) {
+                  console.warn(`[Bridge Server] Aviso ao enriquecer Bunkr ${rawItemUrl}:`, eBkEnrich.message);
+                }
+              }
             } else if (isMediaFire) {
               const mfParsed = parseMediaFireUrl(item.mediafireUrl || rawItemUrl);
               const mfKey = resolvedNumericId || (mfParsed && mfParsed.key) || null;
@@ -4947,16 +4979,27 @@ function downloadBunkrFile(queueItem) {
               const u = new URL(probeUrl);
               nextUrl = `${u.protocol}//${u.host}${nextUrl}`;
             }
+            const nextLower = nextUrl.toLowerCase();
+            if (nextLower.includes('malwarebytes') || (nextLower.includes('block.') && nextLower.includes('cat='))) {
+              const blockedHost = parsedUrl ? parsedUrl.hostname : 'CDN';
+              const hostParts = blockedHost.split('.').filter(Boolean);
+              const wildcardHost = hostParts.length >= 2 ? `*.${hostParts.slice(-2).join('.')}` : blockedHost;
+              return reject(new Error(`Download bloqueado pelo antivírus/firewall local (Malwarebytes) ao acessar ${blockedHost}. Adicione uma exceção para ${wildcardHost} na Proteção Web do Malwarebytes.`));
+            }
             probeUrl = nextUrl;
             directUrl = nextUrl;
             parsedUrl = new URL(directUrl);
             transport = parsedUrl.protocol === 'https:' ? https : http;
             probeRedirects++;
           } else {
-            if (pfResult.realSize > 0) {
+            const pfIsHtmlPage = !!(pfResult.contentType && pfResult.contentType.toLowerCase().includes('text/html'));
+            const pfIsOkBinary = (pfResult.statusCode === 200 || pfResult.statusCode === 206) && !pfIsHtmlPage;
+            if (pfResult.realSize > 0 && pfIsOkBinary) {
               console.log(`[HTTP Direct Worker] Tamanho autoritativo retornado pelo CDN: ${pfResult.realSize} bytes (anterior: ${queueItem.size})`);
               queueItem.size = pfResult.realSize;
               queueItem.sizeFormatted = formatBytes(pfResult.realSize);
+            } else if (pfIsHtmlPage) {
+              console.warn(`[HTTP Direct Worker] Pré-flight recebeu página HTML (${pfResult.realSize || 0} bytes) em vez de binário — preservando tamanho original (${queueItem.size || 0} bytes).`);
             }
 
             let serverFileName = '';
@@ -5140,7 +5183,10 @@ function downloadBunkrFile(queueItem) {
               clearInterval(progressInterval);
               writeStream.destroy();
               cleanupFileOnFailure();
-              return reject(new Error('Download bloqueado pelo antivírus/firewall local (Malwarebytes). Adicione uma exceção para *.tb-cdn.cx ou desative a Proteção Web.'));
+              const blockedHost = targetParsed ? targetParsed.hostname : 'CDN';
+              const hostParts = blockedHost.split('.').filter(Boolean);
+              const wildcardHost = hostParts.length >= 2 ? `*.${hostParts.slice(-2).join('.')}` : blockedHost;
+              return reject(new Error(`Download bloqueado pelo antivírus/firewall local (Malwarebytes) ao acessar ${blockedHost}. Adicione uma exceção para ${wildcardHost} ou desative a Proteção Web.`));
             }
 
             let updatedCookie = currentReqOptions.headers['Cookie'] || '';
