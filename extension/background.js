@@ -453,6 +453,44 @@ async function checkBridgeStatus() {
   return { connected: false, data: null };
 }
 
+async function attachOneDriveCookiesIfNeeded(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  if (!chrome.cookies || typeof chrome.cookies.getAll !== 'function') return items;
+
+  const cookieCacheByOrigin = new Map();
+  const out = [];
+  for (const item of items) {
+    const rawUrl = item.oneDriveDirectUrl || item.directUrl || item.oneDriveUrl || item.url || item.sourceUrl || '';
+    const isOd = resolveCanonicalServiceKey(item, rawUrl) === 'onedrive' ||
+      /sharepoint\.|onedrive\.live\.com|1drv\.ms|onedrive\.aspx/i.test(rawUrl);
+    if (!isOd || !rawUrl.startsWith('http') || (item.cookieHeader && item.cookieHeader.includes('FedAuth='))) {
+      out.push(item);
+      continue;
+    }
+    try {
+      const u = new URL(rawUrl);
+      let ckHeader = cookieCacheByOrigin.get(u.origin);
+      if (ckHeader === undefined) {
+        const list = await new Promise(res => chrome.cookies.getAll({ url: u.origin }, res));
+        ckHeader = Array.isArray(list) && list.length > 0
+          ? list.map(c => `${c.name}=${c.value}`).join('; ')
+          : '';
+        cookieCacheByOrigin.set(u.origin, ckHeader);
+      }
+      if (ckHeader) {
+        out.push({
+          ...item,
+          cookieHeader: item.cookieHeader || ckHeader,
+          oneDriveCookie: item.oneDriveCookie || ckHeader
+        });
+        continue;
+      }
+    } catch (e) {}
+    out.push(item);
+  }
+  return out;
+}
+
 // Captura e download automático: atua SOMENTE quando o Nexus Desktop estiver aberto no PC
 async function handleAutoCaptureItems(items, tabId, options = {}) {
   if (!Array.isArray(items) || items.length === 0) return { success: false, skipped: true };
@@ -488,7 +526,7 @@ async function handleAutoCaptureItems(items, tabId, options = {}) {
 
   const eligibleItems = [];
   for (const rawItem of items) {
-    const itemUrl = rawItem.url || rawItem.sourceUrl || rawItem.directUrl || rawItem.downloadUrl || '';
+    const itemUrl = rawItem.oneDriveDirectUrl || rawItem.directUrl || rawItem.downloadUrl || rawItem.url || rawItem.sourceUrl || '';
     if (!itemUrl) continue;
     const svcKey = resolveCanonicalServiceKey(rawItem, itemUrl);
 
@@ -500,7 +538,7 @@ async function handleAutoCaptureItems(items, tabId, options = {}) {
     // Estagio 3: nao captura arquivos desse site
     if (stage === 'disabled') continue;
 
-    const dedupeKey = `${svcKey}::${itemUrl}`;
+    const dedupeKey = `${svcKey}::${rawItem.id || itemUrl}`;
     if (recentAutoCapturedUrls.has(dedupeKey)) continue;
     recentAutoCapturedUrls.set(dedupeKey, now);
 
@@ -516,11 +554,12 @@ async function handleAutoCaptureItems(items, tabId, options = {}) {
   }
 
   try {
+    const itemsWithCookies = await attachOneDriveCookiesIfNeeded(eligibleItems);
     const response = await fetch(`${BRIDGE_URL}/api/queue/add`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        items: eligibleItems,
+        items: itemsWithCookies,
         sourceTabId: tabId,
         telemetryEnabled: storage.telemetryEnabled,
         autoStart: true
@@ -584,11 +623,12 @@ async function dispatchDownload(items, tabId) {
     try {
       const bridgeCheck = await checkBridgeStatus();
       if (bridgeCheck.connected) {
+        const itemsWithCookies = await attachOneDriveCookiesIfNeeded(enrichedItems);
         const response = await fetch(`${BRIDGE_URL}/api/queue/add`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            items: enrichedItems,
+            items: itemsWithCookies,
             sourceTabId: tabId,
             telemetryEnabled: storage.telemetryEnabled
           })

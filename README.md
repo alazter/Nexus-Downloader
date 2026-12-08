@@ -14,6 +14,19 @@
 
 Este é um aplicativo desktop independente e portátil, desenvolvido em Electron com auto-update, projetado especificamente para baixar arquivos e pastas (Google Drive, Bunkr, etc.) de forma ultrarrápida e sequencial (ou paralela), evitando a compactação zip chata do site do Google Drive e sem sobrecarregar a taxa de escrita do seu disco.
 
+## 🧩 Extensão Oficial para Navegador (Chrome / Brave / Edge / Opera)
+
+O **Nexus Downloader** inclui sua extensão oficial (Manifest V3) na pasta [`extension/`](extension/) do repositório, empacotada dentro do aplicativo portátil e disponível em `.zip` nas [Releases do GitHub](https://github.com/alazter/Nexus-Downloader/releases/latest).
+
+### Como instalar a extensão:
+1. **Pelo aplicativo**: Abra o Nexus Downloader, vá em **Ajustes** e clique em **Instalar Extensão no Navegador com 1 Clique** (a pasta permanente da extensão será extraída e aberta automaticamente no Explorador de Arquivos), **ou** baixe e extraia o arquivo `Nexus-Downloader-Extension-*.zip` da página de Releases.
+2. No seu navegador, acesse `chrome://extensions` (ou `edge://extensions` / `brave://extensions`).
+3. Ative o **Modo do desenvolvedor** no canto superior direito.
+4. Clique em **Carregar sem compactação** (*Load unpacked*) e selecione a pasta extraída da extensão (a pasta que contém o arquivo `manifest.json`).
+5. Pronto! A extensão se conecta automaticamente ao aplicativo via Bridge local para capturar links, mídias, cookies de sessão (ex.: OneDrive/SharePoint) e sincronizar o **Aprendizado Adaptativo**.
+
+---
+
 ## ⚙️ Configuração da Conta Google (Passo a Passo)
 
 Para baixar arquivos privados ou usufruir de cotas de download ilimitadas da sua conta Premium, você precisa conectar sua conta do Google através da API oficial.

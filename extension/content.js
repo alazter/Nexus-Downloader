@@ -315,15 +315,15 @@
     for (const it of itemsToCapture) {
       // Em paginas de espelhos do MultiUp, a captura automatica seleciona apenas o espelho principal (#1) com lista de backups (evita baixar 4 copias do mesmo arquivo)
       if (it.isMultiUpMirror && !it.isPrimaryMultiUpMirror) continue;
-      const targetUrl = it.url || it.sourceUrl || it.directUrl || it.downloadUrl || '';
+      const targetUrl = it.oneDriveDirectUrl || it.directUrl || it.downloadUrl || it.url || it.sourceUrl || '';
       if (!targetUrl) continue;
       const svcKey = resolveServiceKeyFromItemOrUrl(it, targetUrl);
       // Captura automatica atua ESTRITAMENTE em sites suportados + DataNodes
       if (!svcKey || svcKey === 'generic') continue;
       const stage = getEffectiveRoutingStage(svcKey);
       if (stage === 'disabled') continue;
-      const dedupeKey = `${svcKey}::${targetUrl}`;
-      if (tabAutoCapturedUrls.has(dedupeKey)) continue;
+      const dedupeKey = `${svcKey}::${it.id || targetUrl}`;
+      if (tabAutoCapturedUrls.has(dedupeKey) || candidates.some(c => c._dedupeKey === dedupeKey)) continue;
       candidates.push({ ...it, routingMode: stage, _dedupeKey: dedupeKey });
     }
     if (candidates.length === 0) return;
@@ -2292,6 +2292,177 @@
       }, 500);
     }
 
+    // 2.75 Scanner Client-Side Universal para Microsoft OneDrive / SharePoint (onedrive.aspx, /personal/, /sites/, onedrive.live.com, 1drv.ms)
+    if (
+      host.includes('sharepoint.') ||
+      host.includes('sharepoint-df.') ||
+      host.includes('onedrive.live.com') ||
+      host.includes('1drv.ms') ||
+      host.includes('1drv.com') ||
+      url.toLowerCase().includes('onedrive.aspx') ||
+      url.toLowerCase().includes('/_layouts/15/stream.aspx')
+    ) {
+      const safeDecodeOd = (s) => {
+        if (!s) return '';
+        let cur = s;
+        for (let i = 0; i < 2; i++) {
+          try {
+            const dec = decodeURIComponent(cur);
+            if (dec === cur) break;
+            cur = dec;
+          } catch (e) { break; }
+        }
+        return cur;
+      };
+
+      const curU = new URL(window.location.href);
+      const idParam = curU.searchParams.get('id') || curU.searchParams.get('RootFolder') || '';
+      const decodedId = idParam ? safeDecodeOd(idParam) : '';
+      const siteMatch = curU.pathname.match(/^(\/(?:personal|sites|teams)\/[^/]+)/i) ||
+                        (decodedId ? decodedId.match(/^(\/(?:personal|sites|teams)\/[^/]+)/i) : null);
+      const siteBase = siteMatch ? siteMatch[1] : '';
+      const pathSegs = (decodedId || curU.pathname).split('/').filter(Boolean);
+      const rawFolderTitle = pathSegs.length > 0 ? pathSegs[pathSegs.length - 1] : '';
+      const cleanDocTitle = (document.title || '').replace(/\s*[-|]\s*(?:OneDrive|SharePoint).*$/i, '').trim();
+      const odFolderName = (rawFolderTitle && !/^(?:onedrive\.aspx|stream\.aspx|download\.aspx)$/i.test(rawFolderTitle))
+        ? rawFolderTitle
+        : (cleanDocTitle || 'OneDrive_Folder');
+
+      let apiMatchedCount = 0;
+      if (siteBase && decodedId && host.includes('sharepoint')) {
+        try {
+          const rest = decodedId.toLowerCase().startsWith(siteBase.toLowerCase() + '/')
+            ? decodedId.slice(siteBase.length + 1)
+            : '';
+          const libName = rest.split('/').filter(Boolean)[0] || 'Documents';
+          const listRoot = `${siteBase}/${libName}`;
+
+          let nextQuery = `?@a1=${encodeURIComponent(`'${listRoot}'`)}&RootFolder=${encodeURIComponent(decodedId)}&TryNewExperienceSingle=TRUE`;
+          let pageCount = 0;
+          while (nextQuery && pageCount < 10 && apiMatchedCount < 400) {
+            pageCount++;
+            const apiUrl = `${curU.origin}${siteBase}/_api/web/GetListUsingPath(DecodedUrl=@a1)/RenderListDataAsStream${nextQuery}`;
+            const resp = await fetch(apiUrl, {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Accept': 'application/json;odata=verbose',
+                'Content-Type': 'application/json;odata=verbose'
+              },
+              body: JSON.stringify({
+                parameters: {
+                  RenderOptions: 5707527,
+                  AddRequiredFields: true
+                }
+              })
+            });
+            if (!resp.ok) break;
+            const data = await resp.json();
+            const listData = data.ListData || (data.d && data.d.ListData) || data;
+            const rows = Array.isArray(listData.Row) ? listData.Row : [];
+            for (const row of rows) {
+              if (String(row.FSObjType) === '1') continue; // Pasta
+              const fName = String(row.FileLeafRef || row.LinkFilename || '').trim();
+              if (!fName) continue;
+              const fRef = row.FileRef || `${decodedId}/${fName}`;
+              const dlUrl = `${curU.origin}${siteBase}/_layouts/15/download.aspx?SourceUrl=${encodeURIComponent(fRef)}`;
+              if (seenUrls.has(dlUrl)) continue;
+              seenUrls.add(dlUrl);
+              const sizeNum = parseInt(row.File_x0020_Size || row.SMTotalFileStreamSize || 0, 10) || 0;
+              const uid = row.UniqueId ? String(row.UniqueId).replace(/[{}]/g, '') : `od_${Date.now()}_${apiMatchedCount}`;
+              found.push({
+                id: `onedrive_${uid}`,
+                fileId: uid,
+                numericId: uid,
+                url: dlUrl,
+                sourceUrl: window.location.href,
+                originalUrl: window.location.href,
+                oneDriveUrl: window.location.href,
+                oneDriveDirectUrl: dlUrl,
+                directUrl: dlUrl,
+                downloadUrl: dlUrl,
+                filename: fName,
+                name: fName,
+                size: sizeNum,
+                sizeFormatted: sizeNum > 0 ? formatBytes(sizeNum) : (row.FileSizeDisplay || ''),
+                folderName: odFolderName,
+                folderPath: odFolderName,
+                relativePath: `${odFolderName}/${fName}`,
+                preserveRelativePath: true,
+                referer: `${curU.origin}/`,
+                service: 'Microsoft OneDrive',
+                type: getFileType(fName)
+              });
+              apiMatchedCount++;
+            }
+            if (listData.NextHref && typeof listData.NextHref === 'string') {
+              const rawNext = listData.NextHref.startsWith('?') ? listData.NextHref.slice(1) : listData.NextHref;
+              nextQuery = `?@a1=${encodeURIComponent(`'${listRoot}'`)}&${rawNext}`;
+            } else {
+              nextQuery = null;
+            }
+          }
+        } catch (eOdApi) {}
+      }
+
+      // Fallback DOM para visualizacoes onde a API REST nao retornou itens (ex: OneDrive pessoal ou arquivo unico)
+      if (apiMatchedCount === 0) {
+        const domRows = Array.from(document.querySelectorAll('[data-automationid="DetailsRow"], [role="row"]'));
+        domRows.forEach((r, idx) => {
+          const nameEl = r.querySelector('[data-automationid="name"], button[data-automationid="FieldRenderer-name"], a[href], button[data-automationid="name"]');
+          const textContent = (r.innerText || '').trim();
+          const lines = textContent.split('\n').map(l => l.trim()).filter(Boolean);
+          const fName = nameEl ? (nameEl.innerText || nameEl.getAttribute('title') || '').trim() : (lines[0] || '');
+          if (!fName || /^(nome|name|modificado|modified|tamanho|file size)/i.test(fName)) return;
+
+          let sizeBytes = 0;
+          let sizeFormatted = '';
+          for (const l of lines) {
+            const m = l.match(/([\d.,]+)\s*(TB|GB|MB|KB|Bytes)\b/i);
+            if (m) {
+              sizeFormatted = `${m[1]} ${m[2].toUpperCase()}`;
+              const num = parseFloat(m[1].replace(',', '.'));
+              const unit = m[2].toUpperCase();
+              const mult = unit === 'TB' ? 1099511627776 : unit === 'GB' ? 1073741824 : unit === 'MB' ? 1048576 : unit === 'KB' ? 1024 : 1;
+              if (!isNaN(num) && num > 0) sizeBytes = Math.round(num * mult);
+              break;
+            }
+          }
+          if (!fName.includes('.') && !sizeBytes) return;
+
+          const dlUrl = (siteBase && decodedId)
+            ? `${curU.origin}${siteBase}/_layouts/15/download.aspx?SourceUrl=${encodeURIComponent(`${decodedId}/${fName}`)}`
+            : window.location.href;
+          if (seenUrls.has(dlUrl)) return;
+          seenUrls.add(dlUrl);
+
+          found.push({
+            id: `onedrive_dom_${Date.now()}_${idx}`,
+            fileId: `od_dom_${idx}`,
+            numericId: `od_dom_${idx}`,
+            url: dlUrl,
+            sourceUrl: window.location.href,
+            originalUrl: window.location.href,
+            oneDriveUrl: window.location.href,
+            oneDriveDirectUrl: dlUrl,
+            directUrl: dlUrl,
+            downloadUrl: dlUrl,
+            filename: fName,
+            name: fName,
+            size: sizeBytes,
+            sizeFormatted: sizeFormatted,
+            folderName: odFolderName,
+            folderPath: odFolderName,
+            relativePath: `${odFolderName}/${fName}`,
+            preserveRelativePath: true,
+            referer: `${curU.origin}/`,
+            service: 'Microsoft OneDrive',
+            type: getFileType(fName)
+          });
+        });
+      }
+    }
+
     // 2.8 Scanner Client-Side para FileDitch (fileditchfiles.st)
     if (host.includes('fileditch') || host.includes('blehpooffileditchvids')) {
       let fdName = '';
@@ -3200,6 +3371,18 @@
     return false;
   }
 
+  if (window.location.hostname.includes('sharepoint.') || window.location.hostname.includes('onedrive.live.com')) {
+    let lastOneDriveUrl = window.location.href;
+    setInterval(() => {
+      if (window.location.href !== lastOneDriveUrl) {
+        lastOneDriveUrl = window.location.href;
+        if (typeof scanPage === 'function') {
+          setTimeout(() => { scanPage(); }, 900);
+        }
+      }
+    }, 1200);
+  }
+
   if (window.location.hostname.includes('send.now') || window.location.hostname.includes('send.cm') || window.location.hostname.includes('sendit.cloud')) {
     let sendQuotaReported = false;
     const detectAndReportSendQuotaBlock = () => {
@@ -3566,9 +3749,13 @@
       startHudDownload(selected.length);
 
       // Remover os itens selecionados de detectedFiles (movendo-os para Baixando)
-      const selIds = new Set(selected.map(s => String(s.id)));
-      const selUrls = new Set(selected.map(s => s.url || s.directUrl || ''));
-      detectedFiles = detectedFiles.filter(f => !selIds.has(String(f.id)) && !selUrls.has(f.url || f.directUrl || ''));
+      const selIds = new Set(selected.map(s => String(s.id || '')));
+      const selUrls = new Set(selected.map(s => s.oneDriveDirectUrl || s.directUrl || s.url || ''));
+      detectedFiles = detectedFiles.filter(f => {
+        const fid = String(f.id || '');
+        const furl = f.oneDriveDirectUrl || f.directUrl || f.url || '';
+        return !(fid && selIds.has(fid)) && !(furl && selUrls.has(furl));
+      });
       updateHudInitialStats();
       setBatchItems(selected);
 

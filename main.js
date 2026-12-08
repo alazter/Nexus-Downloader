@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const { isBunkrUrl, scanBunkrLink, resolveBunkrDirectUrl } = require('./bunkr-scanner');
 const { isMediaFireUrl, parseMediaFireUrl, scanMediaFireLink, resolveMediaFireDirectUrl } = require('./mediafire-scanner');
 const { isTeraBoxUrl, scanTeraBoxLink, resolveTeraBoxDirectUrl } = require('./terabox-scanner');
-const { isOneDriveUrl, scanOneDriveLink, resolveOneDriveDirectUrl } = require('./onedrive-scanner');
+const { isOneDriveUrl, importOneDriveCookies, scanOneDriveLink, resolveOneDriveDirectUrl } = require('./onedrive-scanner');
 const { isTorboxUrl, scanTorboxLink, resolveTorboxDirectUrl, testTorboxApiKey, fetchTorboxUserDownloads, getTorboxActiveCloudJobsCount, waitForTorboxSlot, controlTorboxItem, extractRealReleaseName, extractCleanShowName } = require('./torbox-scanner');
 const { isDrimeUrl, scanDrimeLink } = require('./drime-scanner');
 const { isTurboUrl, scanTurboLink, resolveTurboDirectUrl } = require('./turbo-scanner');
@@ -405,6 +405,10 @@ function saveQueue() {
       teraboxFsId: item.teraboxFsId || null,
       teraboxThumbs: item.teraboxThumbs || null,
       teraboxDlinkTime: item.teraboxDlinkTime || null,
+      oneDriveUrl: item.oneDriveUrl || null,
+      oneDriveDirectUrl: item.oneDriveDirectUrl || null,
+      oneDriveCookie: item.oneDriveCookie || null,
+      cookieHeader: item.cookieHeader || null,
       name: item.name,
       size: item.size,
       relativePath: item.relativePath,
@@ -951,6 +955,14 @@ app.whenReady().then(() => {
               });
             } catch (eCapTop) {}
 
+            // Se for OneDrive/SharePoint com cookies da extensao, importa imediatamente na sessao isolada
+            const isOneDriveItemPre = itemUrl && (isOneDriveUrl(itemUrl) || item.service === 'Microsoft OneDrive' || item.service === 'onedrive');
+            if (isOneDriveItemPre && (item.cookieHeader || item.oneDriveCookie)) {
+              try {
+                await importOneDriveCookies(itemUrl, item.cookieHeader || item.oneDriveCookie);
+              } catch (eOdCk) {}
+            }
+
             // Se for uma pasta ou álbum que agrupa múltiplos arquivos, expande via scanner nativo
             const isAlbumOrFolder = itemUrl && (
               (isBunkrUrl(itemUrl) && itemUrl.includes('/a/')) ||
@@ -958,6 +970,7 @@ app.whenReady().then(() => {
               (isGoFileUrl(itemUrl) && itemUrl.includes('/d/') && !item.fileId && !item.id?.startsWith('gofile_')) ||
               (isTeraBoxUrl(itemUrl) && (itemUrl.includes('/s/') || itemUrl.includes('/sharing/')) && !item.teraboxDlink) ||
               (isSendUrl(itemUrl) && itemUrl.includes('/s/')) ||
+              (isOneDriveItemPre && !item.oneDriveDirectUrl && !(item.directUrl && String(item.directUrl).toLowerCase().includes('download.aspx')) && !(item.id && String(item.id).startsWith('onedrive_'))) ||
               (itemUrl.includes('drive.google.com') && itemUrl.includes('/folders/') && !item.gdriveFileId && !item.fileId && !(item.id && String(item.id).startsWith('gdrive_')))
             );
 
@@ -996,6 +1009,7 @@ app.whenReady().then(() => {
             const isRapidgator = (item.id && String(item.id).startsWith('rapidgator_')) || rawItemUrl.toLowerCase().includes('rapidgator') || rawItemUrl.toLowerCase().includes('rg.to') || item.service === 'Rapidgator' || item.service === 'rapidgator';
             const isMultiUp = (item.id && String(item.id).startsWith('multiup_')) || rawItemUrl.toLowerCase().includes('multiup.io') || rawItemUrl.toLowerCase().includes('multiup.org') || item.service === 'MultiUp' || item.service === 'multiup';
             const isSendItem = (item.id && String(item.id).startsWith('send_')) || isSendUrl(rawItemUrl) || item.service === 'Send' || item.service === 'send';
+            const isOneDriveItem = (item.id && String(item.id).startsWith('onedrive_')) || isOneDriveUrl(rawItemUrl) || isOneDriveUrl(item.oneDriveUrl) || item.service === 'Microsoft OneDrive' || item.service === 'onedrive';
             const psnInfo = parsePlayStationCdnInfo(rawItemUrl, item.filename || item.name || '');
             const isPlayStation = (item.id && String(item.id).startsWith('psn_')) || !!psnInfo || item.service === 'PlayStation' || item.service === 'playstation';
 
@@ -1316,6 +1330,11 @@ app.whenReady().then(() => {
               fileId = item.fileId || `send_${sendCode}`;
               resolvedNumericId = resolvedNumericId || sendCode;
               if (!itemId) itemId = `send_${sendCode}`;
+            } else if (isOneDriveItem) {
+              const odHash = crypto.createHash('sha256').update(String(item.oneDriveDirectUrl || item.directUrl || rawItemUrl || item.name || Date.now())).digest('hex').slice(0, 16);
+              fileId = item.fileId || `od_${odHash}`;
+              resolvedNumericId = resolvedNumericId || fileId;
+              if (!itemId) itemId = `onedrive_${odHash}`;
             } else if (isPlayStation) {
               const psHash = crypto.createHash('sha256').update(String(rawItemUrl)).digest('hex').slice(0, 16);
               fileId = item.fileId || `psn_${psHash}`;
@@ -1335,6 +1354,7 @@ app.whenReady().then(() => {
               else if (is1Fichier) resolvedService = '1Fichier';
               else if (isRapidgator) resolvedService = 'Rapidgator';
               else if (isSendItem) resolvedService = 'Send';
+              else if (isOneDriveItem) resolvedService = 'Microsoft OneDrive';
               else if (isPlayStation) resolvedService = 'PlayStation';
               else if (isFilester) resolvedService = 'Filester';
               else if (isMegaUp) resolvedService = 'MegaUp';
@@ -1369,6 +1389,9 @@ app.whenReady().then(() => {
               downloadUrl: isMediaFire ? (hasDirectMfCdn ? item.directUrl : '') : (item.downloadUrl || item.directUrl || item.url || rawItemUrl),
               bunkrPageUrl: isBunkr ? (item.url || item.sourceUrl || rawItemUrl) : null,
               mediafireUrl: resolvedMfUrl,
+              oneDriveUrl: isOneDriveItem ? (item.oneDriveUrl || item.originPageUrl || item.sourceUrl || item.url || rawItemUrl) : null,
+              oneDriveDirectUrl: isOneDriveItem ? (item.oneDriveDirectUrl || item.directUrl || item.downloadUrl || null) : null,
+              oneDriveCookie: isOneDriveItem ? (item.oneDriveCookie || item.cookieHeader || null) : null,
               size: item.size || 0,
               sizeFormatted: item.sizeFormatted || '',
               service: resolvedService,
@@ -3899,12 +3922,25 @@ function downloadBunkrFile(queueItem) {
           queueItem.size = mfInfo.size;
           queueItem.sizeFormatted = formatBytes(mfInfo.size);
         }
-      } else if (queueItem.id && (queueItem.id.startsWith('onedrive_') || isOneDriveUrl(queueItem.oneDriveUrl))) {
+      } else if (
+        (queueItem.id && String(queueItem.id).startsWith('onedrive_')) ||
+        isOneDriveUrl(queueItem.oneDriveUrl) ||
+        isOneDriveUrl(queueItem.oneDriveDirectUrl) ||
+        isOneDriveUrl(queueItem.url) ||
+        isOneDriveUrl(queueItem.sourceUrl)
+      ) {
         console.log(`[OneDrive Worker] Resolvendo link direto para "${queueItem.name}"...`);
-        const odInfo = await resolveOneDriveDirectUrl(queueItem.numericId, queueItem.oneDriveUrl, queueItem.oneDriveDirectUrl);
+        const odPageUrl = queueItem.oneDriveUrl || queueItem.sourceUrl || queueItem.url || queueItem.originalUrl || '';
+        const odDirectCandidate = queueItem.oneDriveDirectUrl || ((queueItem.directUrl && String(queueItem.directUrl).toLowerCase().includes('download.aspx')) ? queueItem.directUrl : '');
+        const odInfo = await resolveOneDriveDirectUrl(
+          queueItem.numericId,
+          odPageUrl,
+          odDirectCandidate,
+          queueItem.oneDriveCookie || queueItem.cookieHeader || ''
+        );
         directUrl = odInfo.directUrl;
         referer = odInfo.referer || 'https://sharepoint.com/';
-        cookieHeader = odInfo.cookie || queueItem.oneDriveCookie || '';
+        cookieHeader = odInfo.cookie || queueItem.oneDriveCookie || queueItem.cookieHeader || '';
       } else if (queueItem.id && (queueItem.id.startsWith('torbox_') || queueItem.torboxType)) {
         const underlyingService = getItemServiceKey(queueItem);
         const canUseTorbox = shouldUseTorboxForItem(queueItem, underlyingService);
@@ -5876,10 +5912,31 @@ ipcMain.handle('select-download-dir', async () => {
 });
 
 // Handlers da Extensão e Telemetria
+function resolveExtensionFolderForUser() {
+  const devExtensionPath = path.join(__dirname, 'extension');
+  if (!app.isPackaged) {
+    return devExtensionPath;
+  }
+
+  const bundledExtensionPath = path.join(process.resourcesPath, 'extension');
+  const sourcePath = fs.existsSync(bundledExtensionPath) ? bundledExtensionPath : devExtensionPath;
+  const persistentTargetPath = path.join(app.getPath('userData'), 'Nexus-Downloader-Extension');
+
+  if (fs.existsSync(sourcePath)) {
+    fs.mkdirSync(persistentTargetPath, { recursive: true });
+    fs.cpSync(sourcePath, persistentTargetPath, { recursive: true, force: true });
+    return persistentTargetPath;
+  }
+  return sourcePath;
+}
+
 ipcMain.handle('open-extension-folder', async () => {
-  const extensionPath = path.join(__dirname, 'extension');
   try {
-    await shell.openPath(extensionPath);
+    const extensionPath = resolveExtensionFolderForUser();
+    const openError = await shell.openPath(extensionPath);
+    if (openError) {
+      return { success: false, error: openError, path: extensionPath };
+    }
     return { success: true, path: extensionPath };
   } catch (err) {
     return { success: false, error: err.message };
@@ -6009,7 +6066,7 @@ function detectHosterNameFromUrl(url) {
   if (u.includes('filekeeper')) return 'FileKeeper';
   if (u.includes('fileditch')) return 'FileDitch';
   if (u.includes('filester')) return 'Filester';
-  if (u.includes('onedrive') || u.includes('sharepoint')) return 'Microsoft OneDrive';
+  if (u.includes('onedrive') || u.includes('sharepoint') || u.includes('1drv.ms') || u.includes('1drv.com')) return 'Microsoft OneDrive';
   if (u.includes('drive.google')) return 'Google Drive';
   if (u.includes('dl.playstation.net') || u.includes('playstation.net')) return 'PlayStation';
   if (u.startsWith('magnet:') || u.endsWith('.torrent')) return 'Torrent';
@@ -6645,8 +6702,9 @@ function addFilesToQueue(files) {
       teraboxFsId: file.teraboxFsId || file.numericId || null,
       teraboxThumbs: file.teraboxThumbs || null,
       teraboxDlinkTime: file.teraboxDlinkTime || Date.now(),
-      oneDriveUrl: file.oneDriveUrl || null,
-      oneDriveDirectUrl: file.oneDriveDirectUrl || null,
+      oneDriveUrl: file.oneDriveUrl || (isOneDriveUrl(itemSourceUrl) ? itemSourceUrl : null),
+      oneDriveDirectUrl: file.oneDriveDirectUrl || (isOneDriveUrl(file.directUrl) && String(file.directUrl).toLowerCase().includes('download.aspx') ? file.directUrl : null),
+      oneDriveCookie: file.oneDriveCookie || (isOneDriveUrl(itemSourceUrl) ? (file.cookieHeader || null) : null),
       torboxType: file.torboxType || null,
       torboxId: file.torboxId || 0,
       torboxFileId: (file.torboxFileId !== undefined && file.torboxFileId !== null) ? file.torboxFileId : 0,
